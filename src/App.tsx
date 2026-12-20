@@ -13,6 +13,7 @@ import {
   MapPin,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
   Upload,
 } from 'lucide-react';
 import { CameraPreset, Viewport3D } from './components/Viewport3D';
@@ -69,6 +70,7 @@ export default function App() {
     injuries: InjuryRecord[];
     checkIns: CheckInRecord[];
   } | null>(null);
+  const [showPrivacyModal, setShowPrivacyModal] = useState<boolean>(false);
 
   // 3D Viewport & Anatomy Layer state
   const [pinMode, setPinMode] = useState<boolean>(false);
@@ -657,7 +659,7 @@ export default function App() {
                 <button
                   type="button"
                   disabled={syncing}
-                  onClick={() => handleGoogleSignIn(false)}
+                  onClick={() => setShowPrivacyModal(true)}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-800 shadow-2xs transition hover:bg-stone-100 disabled:opacity-50"
                 >
                   <LogIn className="h-3 w-3" />
@@ -785,10 +787,95 @@ export default function App() {
 
         {/* Discreet Attribution Footer (Desktop) */}
         <div className="hidden border-t border-stone-200/70 bg-stone-50/70 px-4 py-2 text-[10px] text-stone-400 md:block">
-          3D Anatomy: Z-Anatomy (CC BY-SA 4.0) / BodyParts3D (CC BY-SA 2.1 JP)
+          <div className="flex items-center justify-between gap-2">
+            <span>3D: Z-Anatomy (CC BY-SA 4.0) / BodyParts3D</span>
+            <a
+              href={`${import.meta.env.BASE_URL}privacy.html`}
+              target="_blank"
+              rel="noreferrer"
+              className="font-medium text-stone-500 hover:text-stone-900 hover:underline"
+            >
+              Privacy
+            </a>
+          </div>
         </div>
         </div>
       </aside>
+
+      {/* Privacy & Confidential Google Drive Storage Notice Modal */}
+      {showPrivacyModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/40 p-4 backdrop-blur-xs"
+          onClick={() => setShowPrivacyModal(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-stone-200 bg-white p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
+                <ShieldCheck className="h-5 w-5" />
+              </div>
+              <div>
+                <h2 className="text-base font-semibold text-stone-900">
+                  Your Data Stays 100% Private
+                </h2>
+                <p className="mt-0.5 text-xs text-stone-500">
+                  Private Google Drive Storage Notice
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-4 space-y-2.5 rounded-xl border border-stone-200/80 bg-stone-50/80 p-3.5 text-xs leading-relaxed text-stone-700">
+              <p>
+                All of your injury logs and recovery check-ins are saved{' '}
+                <strong className="font-semibold text-stone-900">
+                  confidentially in your own Google Drive
+                </strong>{' '}
+                (in a private Google Sheet named{' '}
+                <span className="font-mono text-[11px] text-stone-900">
+                  Kinetic3D_Injury_Log
+                </span>
+                ).
+              </p>
+              <p>
+                <strong className="font-semibold text-stone-900">
+                  Not disclosed to other people or the developer:
+                </strong>{' '}
+                This app has no central database or external backend — your health data is never
+                shared with, viewable by, or disclosed to the developer or any third party.
+              </p>
+              <p className="text-[11px] text-stone-500">
+                We request only minimal <span className="font-mono">drive.file</span> permission,
+                which accesses exclusively the single spreadsheet created by this app and never
+                your other Google Drive files.
+              </p>
+            </div>
+
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setShowPrivacyModal(false)}
+                className="rounded-lg border border-stone-300 bg-white px-3.5 py-2 text-xs font-semibold text-stone-700 transition hover:bg-stone-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={syncing}
+                onClick={() => {
+                  setShowPrivacyModal(false);
+                  void handleGoogleSignIn(false);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-stone-900 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-stone-800 disabled:opacity-50"
+              >
+                <LogIn className="h-3.5 w-3.5" />
+                Continue with Google
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
