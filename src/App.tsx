@@ -1,0 +1,794 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  ChevronDown,
+  ChevronUp,
+  Cloud,
+  CloudOff,
+  Crosshair,
+  ExternalLink,
+  Layers,
+  LogIn,
+  LogOut,
+  MapPin,
+  RefreshCw,
+  RotateCcw,
+  Upload,
+} from 'lucide-react';
+import { CameraPreset, Viewport3D } from './components/Viewport3D';
+import { InjuryForm } from './components/InjuryForm';
+import { InjuryDetailPanel } from './components/InjuryDetailPanel';
+import { InjuryListPanel } from './components/InjuryListPanel';
+import { AnatomyHitInfo } from './lib/anatomyNaming';
+import {
+  CheckInRecord,
+  InjuryRecord,
+  InjuryStatus,
+  PendingPinPlacement,
+} from './types/injury';
+import {
+  clearGuestData,
+  clearSheetCache,
+  loadGuestData,
+  loadSheetCache,
+  saveGuestData,
+  saveSheetCache,
+} from './services/localStorageService';
+import {
+  appendCheckInRow,
+  appendGuestImportBatch,
+  appendInjuryRow,
+  AuthExpiredError,
+  clearAccessToken,
+  deleteCheckInRow,
+  deleteInjuryAndCheckIns,
+  fetchAllSheetData,
+  findOrCreateSpreadsheet,
+  getSpreadsheetUrl,
+  isGoogleAuthConfigured,
+  requestGoogleAccessToken,
+  updateInjuryRow,
+} from './services/googleDriveService';
+
+type AuthMode = 'guest' | 'google';
+type DrawerHeight = 'collapsed' | 'half' | 'expanded';
+
+export default function App() {
+  // Data state
+  const [injuries, setInjuries] = useState<InjuryRecord[]>([]);
+  const [checkIns, setCheckIns] = useState<CheckInRecord[]>([]);
+
+  // Auth & Sync state
+  const [authMode, setAuthMode] = useState<AuthMode>('guest');
+  const [spreadsheetId, setSpreadsheetId] = useState<string | null>(null);
+  const [syncing, setSyncing] = useState<boolean>(false);
+  const [saving, setSaving] = useState<boolean>(false);
+  const [sessionExpired, setSessionExpired] = useState<boolean>(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [guestImportOffer, setGuestImportOffer] = useState<{
+    injuries: InjuryRecord[];
+    checkIns: CheckInRecord[];
+  } | null>(null);
+
+  // 3D Viewport & Anatomy Layer state
+  const [pinMode, setPinMode] = useState<boolean>(false);
+  const [pendingPin, setPendingPin] = useState<PendingPinPlacement | null>(null);
+  const [hoverStructure, setHoverStructure] = useState<AnatomyHitInfo | null>(null);
+  const [muscleOpacity, setMuscleOpacity] = useState<number>(1.0);
+  const [showBones, setShowBones] = useState<boolean>(true);
+  const [showJoints, setShowJoints] = useState<boolean>(false);
+  const [layersPopoverOpen, setLayersPopoverOpen] = useState<boolean>(false);
+  const [cameraPreset, setCameraPreset] = useState<{ preset: CameraPreset; seq: number }>({
+    preset: 'reset',
+    seq: 0,
+  });
+  const [focusPoint, setFocusPoint] = useState<{
+    x: number;
+    y: number;
+    z: number;
+    seq: number;
+  } | null>(null);
+
+  // Selection & UI mode state
+  const [selectedInjuryId, setSelectedInjuryId] = useState<string | null>(null);
+  const [editingInjuryId, setEditingInjuryId] = useState<string | null>(null);
+  const [drawerHeight, setDrawerHeight] = useState<DrawerHeight>('collapsed');
+
+  const googleConfigured = isGoogleAuthConfigured();
+
+  // Initialize from Guest localStorage (or cached Sheet preview if present)
+  useEffect(() => {
+    const guest = loadGuestData();
+    const cached = loadSheetCache();
+    if (cached && cached.injuries.length > 0 && guest.injuries.length === 0) {
+      setInjuries(cached.injuries);
+      setCheckIns(cached.checkIns);
+      setSpreadsheetId(cached.spreadsheetId);
+      setAuthMode('google');
+      setSessionExpired(true); // Cached view until user taps one-tap reconnect
+    } else {
+      setInjuries(guest.injuries);
+      setCheckIns(guest.checkIns);
+      setAuthMode('guest');
+    }
+  }, []);
+
+  const persistLocal = useCallback(
+    (nextInjuries: InjuryRecord[], nextCheckIns: CheckInRecord[], mode: AuthMode, sheetId: string | null) => {
+      if (mode === 'guest') {
+        saveGuestData({ injuries: nextInjuries, checkIns: nextCheckIns });
+      } else if (sheetId) {
+        saveSheetCache({
+          spreadsheetId: sheetId,
+          injuries: nextInjuries,
+          checkIns: nextCheckIns,
+          syncedAt: new Date().toISOString(),
+        });
+      }
+    },
+    []
+  );
+
+  // Sign in or reconnect with Google OAuth (drive.file only)
+  const handleGoogleSignIn = async (isReconnect = false) => {
+    setSyncError(null);
+    setSyncing(true);
+    try {
+      await requestGoogleAccessToken(isReconnect ? '' : 'select_account');
+      setSessionExpired(false);
+
+      const { spreadsheetId: sheetId } = await findOrCreateSpreadsheet();
+      setSpreadsheetId(sheetId);
+
+      const sheetData = await fetchAllSheetData(sheetId);
+      setInjuries(sheetData.injuries);
+      setCheckIns(sheetData.checkIns);
+      setAuthMode('google');
+      saveSheetCache({
+        spreadsheetId: sheetId,
+        injuries: sheetData.injuries,
+        checkIns: sheetData.checkIns,
+        syncedAt: new Date().toISOString(),
+      });
+
+      // Offer to import local Guest Mode pins if any exist
+      const localGuest = loadGuestData();
+      if (localGuest.injuries.length > 0) {
+        setGuestImportOffer(localGuest);
+      }
+    } catch (err) {
+      if (err instanceof AuthExpiredError) {
+        setSessionExpired(true);
+      } else {
+        setSyncError(err instanceof Error ? err.message : 'Google Sign-In failed.');
+      }
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleRefreshSheet = async () => {
+    if (authMode !== 'google' || !spreadsheetId) return;
+    setSyncError(null);
+    setSyncing(true);
+    try {
+      const sheetData = await fetchAllSheetData(spreadsheetId);
+      setInjuries(sheetData.injuries);
+      setCheckIns(sheetData.checkIns);
+      saveSheetCache({
+        spreadsheetId,
+        injuries: sheetData.injuries,
+        checkIns: sheetData.checkIns,
+        syncedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      if (err instanceof AuthExpiredError) {
+        setSessionExpired(true);
+      } else {
+        setSyncError(err instanceof Error ? err.message : 'Failed to sync from Google Sheets.');
+      }
+    } finally {
+      setSyncing(false);
+    }
+  };
+
+  const handleSignOut = () => {
+    clearAccessToken();
+    clearSheetCache();
+    setAuthMode('guest');
+    setSpreadsheetId(null);
+    setSessionExpired(false);
+    setGuestImportOffer(null);
+    setSelectedInjuryId(null);
+    setEditingInjuryId(null);
+    const guest = loadGuestData();
+    setInjuries(guest.injuries);
+    setCheckIns(guest.checkIns);
+  };
+
+  const handleImportGuestPins = async () => {
+    if (!guestImportOffer || !spreadsheetId) return;
+    setSaving(true);
+    setSyncError(null);
+    try {
+      await appendGuestImportBatch(
+        spreadsheetId,
+        guestImportOffer.injuries,
+        guestImportOffer.checkIns
+      );
+      const mergedInjuries = [...injuries, ...guestImportOffer.injuries];
+      const mergedCheckIns = [...checkIns, ...guestImportOffer.checkIns];
+      setInjuries(mergedInjuries);
+      setCheckIns(mergedCheckIns);
+      persistLocal(mergedInjuries, mergedCheckIns, 'google', spreadsheetId);
+      clearGuestData();
+      setGuestImportOffer(null);
+    } catch (err) {
+      if (err instanceof AuthExpiredError) {
+        setSessionExpired(true);
+      } else {
+        setSyncError(err instanceof Error ? err.message : 'Failed to import guest pins.');
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // Wrapper for write operations to catch 1-hour OAuth expiry cleanly
+  const runWrite = async (fn: () => Promise<void>) => {
+    setSaving(true);
+    setSyncError(null);
+    try {
+      await fn();
+    } catch (err) {
+      if (err instanceof AuthExpiredError) {
+        setSessionExpired(true);
+      } else {
+        setSyncError(err instanceof Error ? err.message : 'Failed to save changes.');
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  // Pin Placement & CRUD handlers
+  const handleTogglePinMode = () => {
+    setPinMode((prev) => {
+      const next = !prev;
+      if (next) {
+        setSelectedInjuryId(null);
+        setEditingInjuryId(null);
+        setPendingPin(null);
+        setDrawerHeight('collapsed'); // Unobstructed mobile body for tapping
+      } else {
+        setPendingPin(null);
+      }
+      return next;
+    });
+  };
+
+  const handlePlacePin = (placement: PendingPinPlacement) => {
+    setPendingPin(placement);
+    setSelectedInjuryId(null);
+    setEditingInjuryId(null);
+    setDrawerHeight('expanded');
+  };
+
+  const handleCreateInjury = async (record: InjuryRecord) => {
+    await runWrite(async () => {
+      if (authMode === 'google' && spreadsheetId) {
+        await appendInjuryRow(spreadsheetId, record);
+      }
+      const nextInjuries = [...injuries, record];
+      setInjuries(nextInjuries);
+      persistLocal(nextInjuries, checkIns, authMode, spreadsheetId);
+      setPendingPin(null);
+      setPinMode(false);
+      setSelectedInjuryId(record.id);
+      setDrawerHeight('half');
+    });
+  };
+
+  const handleUpdateInjury = async (updated: InjuryRecord) => {
+    await runWrite(async () => {
+      if (authMode === 'google' && spreadsheetId) {
+        await updateInjuryRow(spreadsheetId, updated);
+      }
+      const nextInjuries = injuries.map((i) => (i.id === updated.id ? updated : i));
+      setInjuries(nextInjuries);
+      persistLocal(nextInjuries, checkIns, authMode, spreadsheetId);
+      setEditingInjuryId(null);
+      setSelectedInjuryId(updated.id);
+    });
+  };
+
+  const handleQuickStatusChange = async (injury: InjuryRecord, status: InjuryStatus) => {
+    const updated: InjuryRecord = { ...injury, status };
+    await handleUpdateInjury(updated);
+  };
+
+  const handleDeleteInjury = async (injuryId: string) => {
+    await runWrite(async () => {
+      if (authMode === 'google' && spreadsheetId) {
+        await deleteInjuryAndCheckIns(spreadsheetId, injuryId);
+      }
+      const nextInjuries = injuries.filter((i) => i.id !== injuryId);
+      const nextCheckIns = checkIns.filter((c) => c.injuryId !== injuryId);
+      setInjuries(nextInjuries);
+      setCheckIns(nextCheckIns);
+      persistLocal(nextInjuries, nextCheckIns, authMode, spreadsheetId);
+      setSelectedInjuryId(null);
+      setEditingInjuryId(null);
+    });
+  };
+
+  const handleAddCheckIn = async (injury: InjuryRecord, checkIn: CheckInRecord) => {
+    await runWrite(async () => {
+      const updatedParent: InjuryRecord = {
+        ...injury,
+        severity: checkIn.severity,
+        status: checkIn.status,
+      };
+      if (authMode === 'google' && spreadsheetId) {
+        await appendCheckInRow(spreadsheetId, checkIn);
+        await updateInjuryRow(spreadsheetId, updatedParent);
+      }
+      const nextCheckIns = [...checkIns, checkIn];
+      const nextInjuries = injuries.map((i) => (i.id === injury.id ? updatedParent : i));
+      setCheckIns(nextCheckIns);
+      setInjuries(nextInjuries);
+      persistLocal(nextInjuries, nextCheckIns, authMode, spreadsheetId);
+    });
+  };
+
+  const handleDeleteCheckIn = async (checkInId: string) => {
+    await runWrite(async () => {
+      if (authMode === 'google' && spreadsheetId) {
+        await deleteCheckInRow(spreadsheetId, checkInId);
+      }
+      const nextCheckIns = checkIns.filter((c) => c.checkInId !== checkInId);
+      setCheckIns(nextCheckIns);
+      persistLocal(injuries, nextCheckIns, authMode, spreadsheetId);
+    });
+  };
+
+  const handleSelectInjury = (injury: InjuryRecord) => {
+    setPinMode(false);
+    setPendingPin(null);
+    setEditingInjuryId(null);
+    setSelectedInjuryId(injury.id);
+    setDrawerHeight('half');
+    setFocusPoint((prev) => ({
+      x: injury.posX,
+      y: injury.posY,
+      z: injury.posZ,
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+  };
+
+  const handleSelectInjuryById = (id: string) => {
+    const found = injuries.find((i) => i.id === id);
+    if (found) handleSelectInjury(found);
+  };
+
+  const triggerCamera = (preset: CameraPreset) => {
+    setCameraPreset((prev) => ({ preset, seq: prev.seq + 1 }));
+  };
+
+  const selectedInjury = injuries.find((i) => i.id === selectedInjuryId) ?? null;
+  const editingInjury = injuries.find((i) => i.id === editingInjuryId) ?? null;
+  const selectedCheckIns = selectedInjury
+    ? checkIns.filter((c) => c.injuryId === selectedInjury.id)
+    : [];
+
+  const activeCount = injuries.filter((i) => i.status === 'Active').length;
+  const healingCount = injuries.filter((i) => i.status === 'Healing').length;
+
+  const mobileDrawerHeightClass =
+    drawerHeight === 'expanded'
+      ? 'h-[82%]'
+      : drawerHeight === 'half'
+      ? 'h-[50%]'
+      : 'h-[58px] overflow-hidden';
+
+  const cycleDrawer = () => {
+    setDrawerHeight((prev) =>
+      prev === 'collapsed' ? 'half' : prev === 'half' ? 'expanded' : 'collapsed'
+    );
+  };
+
+  return (
+    <div className="relative flex h-full w-full flex-col overflow-hidden bg-[#f5f1eb] text-stone-900 md:flex-row">
+      {/* Main 3D Warm Studio Clay Viewport */}
+      <main className="relative h-full w-full flex-1 md:order-2">
+        <Viewport3D
+          injuries={injuries}
+          selectedInjuryId={selectedInjuryId}
+          pinMode={pinMode}
+          pendingPin={pendingPin}
+          muscleOpacity={muscleOpacity}
+          showBones={showBones}
+          showJoints={showJoints}
+          cameraPreset={cameraPreset}
+          focusPoint={focusPoint}
+          onPlacePin={handlePlacePin}
+          onSelectInjury={handleSelectInjuryById}
+          onHoverStructure={setHoverStructure}
+        />
+
+        {/* Top-Left: Pin Placement Mode Toggle + Live Hover Readout */}
+        <div className="absolute left-3 top-3 z-20 flex flex-col items-start gap-2 sm:left-4 sm:top-4">
+          <button
+            type="button"
+            onClick={handleTogglePinMode}
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold shadow-sm backdrop-blur-md transition sm:gap-2 sm:px-3.5 sm:py-2 ${
+              pinMode
+                ? 'border-blue-600 bg-blue-600 text-white hover:bg-blue-700'
+                : 'border-stone-200/90 bg-white/90 text-stone-900 hover:bg-white'
+            }`}
+          >
+            <Crosshair className="h-3.5 w-3.5 shrink-0" />
+            <span className="sm:hidden">{pinMode ? 'Tap Body' : 'Pin'}</span>
+            <span className="hidden sm:inline">
+              {pinMode ? 'Pin Mode Active — Tap Body' : 'Place Injury Pin'}
+            </span>
+          </button>
+
+          {pinMode && hoverStructure && (
+            <div className="pointer-events-none max-w-[260px] rounded-xl border border-blue-200 bg-white/95 px-3 py-1.5 text-xs shadow-sm backdrop-blur-md">
+              <p className="font-semibold text-stone-900">{hoverStructure.displayName}</p>
+              <p className="text-[10px] text-blue-600">
+                {hoverStructure.layer} layer · Click to drop pin
+              </p>
+            </div>
+          )}
+        </div>
+
+        {/* Top-Right: Camera Presets + Collapsible Anatomy Layers Popover */}
+        <div className="absolute right-3 top-3 z-20 flex flex-col items-end gap-2 sm:right-4 sm:top-4">
+          <div className="flex items-center gap-0.5 rounded-xl border border-stone-200/90 bg-white/90 p-1 shadow-xs backdrop-blur-md sm:gap-1">
+            {(
+              [
+                ['front', 'Front', false],
+                ['back', 'Back', false],
+                ['left', 'L', true],
+                ['right', 'R', true],
+                ['upper', 'Upper', false],
+              ] as Array<[CameraPreset, string, boolean]>
+            ).map(([key, label, desktopOnly]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => triggerCamera(key)}
+                className={`${
+                  desktopOnly ? 'hidden sm:inline-block' : ''
+                } rounded-lg px-2 py-1 text-[11px] font-medium text-stone-600 transition hover:bg-stone-100 hover:text-stone-900 sm:px-2.5 sm:text-xs`}
+              >
+                {label}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => triggerCamera('reset')}
+              title="Reset Camera"
+              className="rounded-lg p-1 text-stone-500 transition hover:bg-stone-100 hover:text-stone-900"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+            </button>
+            <div className="mx-0.5 h-4 w-px bg-stone-200" />
+            <button
+              type="button"
+              onClick={() => setLayersPopoverOpen((v) => !v)}
+              className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold transition sm:text-xs ${
+                layersPopoverOpen
+                  ? 'bg-stone-900 text-white'
+                  : 'text-stone-700 hover:bg-stone-100'
+              }`}
+            >
+              <Layers className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Layers</span>
+            </button>
+          </div>
+
+          {layersPopoverOpen && (
+            <div className="w-64 rounded-2xl border border-stone-200 bg-white/95 p-3.5 shadow-lg backdrop-blur-md">
+              <p className="mb-2.5 text-[11px] font-semibold uppercase tracking-wider text-stone-500">
+                Anatomy Layers
+              </p>
+
+              <div className="mb-3">
+                <div className="mb-1 flex items-center justify-between text-xs">
+                  <span className="font-medium text-stone-700">Muscle Opacity</span>
+                  <span className="font-mono text-stone-500">
+                    {Math.round(muscleOpacity * 100)}%
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={100}
+                  value={Math.round(muscleOpacity * 100)}
+                  onChange={(e) => setMuscleOpacity(Number(e.target.value) / 100)}
+                  className="w-full cursor-pointer"
+                />
+                <p className="mt-0.5 text-[10px] text-stone-400">
+                  Drag to 0% to pin directly onto bones &amp; joints.
+                </p>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="flex cursor-pointer items-center justify-between rounded-lg border border-stone-200 bg-stone-50/70 px-2.5 py-1.5 text-xs font-medium text-stone-700">
+                  <span>Skeleton Bones</span>
+                  <input
+                    type="checkbox"
+                    checked={showBones}
+                    onChange={(e) => setShowBones(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-stone-900"
+                  />
+                </label>
+                <label className="flex cursor-pointer items-center justify-between rounded-lg border border-stone-200 bg-stone-50/70 px-2.5 py-1.5 text-xs font-medium text-stone-700">
+                  <span>Joints &amp; Ligaments</span>
+                  <input
+                    type="checkbox"
+                    checked={showJoints}
+                    onChange={(e) => setShowJoints(e.target.checked)}
+                    className="h-3.5 w-3.5 accent-stone-900"
+                  />
+                </label>
+              </div>
+            </div>
+          )}
+        </div>
+      </main>
+
+      {/* Desktop Sidebar (Left) / Mobile Collapsible Bottom Drawer */}
+      <aside
+        className={`fixed inset-x-0 bottom-0 z-30 flex flex-col rounded-t-2xl border-t border-stone-200 bg-white/95 shadow-2xl backdrop-blur-md transition-[height] duration-300 md:static md:order-1 md:h-full md:w-[400px] md:shrink-0 md:rounded-none md:border-r md:border-t-0 md:shadow-none ${mobileDrawerHeightClass}`}
+      >
+        {/* Mobile Drawer Handle Bar */}
+        <div
+          onClick={cycleDrawer}
+          className="flex h-[58px] shrink-0 cursor-pointer flex-col items-center justify-center border-b border-stone-200/70 px-4 md:hidden"
+        >
+          <div className="mb-1.5 h-1 w-10 rounded-full bg-stone-300" />
+          <div className="flex w-full items-center justify-between">
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-semibold text-stone-900">Kinetic3D</span>
+              <span className="rounded-full bg-stone-100 px-2 py-0.5 text-[11px] font-medium text-stone-600">
+                {activeCount} Active · {healingCount} Healing
+              </span>
+            </div>
+            <span className="inline-flex items-center gap-1 text-xs font-medium text-stone-500">
+              {drawerHeight === 'expanded' ? (
+                <>
+                  Hide <ChevronDown className="h-3.5 w-3.5" />
+                </>
+              ) : (
+                <>
+                  {drawerHeight === 'collapsed' ? 'Open Log' : 'Expand'}{' '}
+                  <ChevronUp className="h-3.5 w-3.5" />
+                </>
+              )}
+            </span>
+          </div>
+        </div>
+
+        {/* Collapsible Inner Body (always visible on desktop, hidden when collapsed on mobile) */}
+        <div
+          className={`${
+            drawerHeight === 'collapsed' ? 'hidden md:flex' : 'flex'
+          } min-h-0 flex-1 flex-col`}
+        >
+        {/* App Brand + Auth / Google Drive Sync Header */}
+        <div className="hidden border-b border-stone-200/80 px-4 py-3.5 md:block">
+          <div className="flex items-center justify-between gap-2">
+            <div>
+              <h1 className="text-base font-semibold tracking-tight text-stone-900">
+                Kinetic3D Injury Tracker
+              </h1>
+              <p className="text-[11px] text-stone-500">
+                {activeCount} Active · {healingCount} Healing · {injuries.length} Total
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleTogglePinMode}
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                pinMode
+                  ? 'bg-blue-600 text-white hover:bg-blue-700'
+                  : 'bg-stone-900 text-white hover:bg-stone-800'
+              }`}
+            >
+              <MapPin className="h-3.5 w-3.5" />
+              {pinMode ? 'Cancel Pin' : 'New Pin'}
+            </button>
+          </div>
+        </div>
+
+        {/* Google Drive Sync Strip */}
+        <div className="flex items-center justify-between gap-2 border-b border-stone-200/80 bg-stone-50/80 px-4 py-2 text-xs">
+          {authMode === 'google' ? (
+            <>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <Cloud className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                <span className="truncate font-medium text-stone-700">
+                  {sessionExpired ? 'Drive Cached (Paused)' : 'Google Drive Synced'}
+                </span>
+                {spreadsheetId && (
+                  <a
+                    href={getSpreadsheetUrl(spreadsheetId)}
+                    target="_blank"
+                    rel="noreferrer"
+                    title="Open Kinetic3D_Injury_Log in Google Sheets"
+                    className="inline-flex items-center gap-0.5 text-[11px] font-medium text-stone-500 hover:text-stone-900"
+                  >
+                    Sheet
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                )}
+              </div>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  disabled={syncing}
+                  onClick={handleRefreshSheet}
+                  title="Sync from Google Sheets"
+                  className="rounded-md p-1 text-stone-500 transition hover:bg-stone-200/70 hover:text-stone-900 disabled:opacity-40"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${syncing ? 'animate-spin' : ''}`} />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  title="Sign out to Guest Mode"
+                  className="rounded-md p-1 text-stone-500 transition hover:bg-stone-200/70 hover:text-stone-900"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex items-center gap-1.5 min-w-0">
+                <CloudOff className="h-3.5 w-3.5 shrink-0 text-stone-400" />
+                <span className="truncate font-medium text-stone-600">Guest Mode (Local)</span>
+              </div>
+              {googleConfigured ? (
+                <button
+                  type="button"
+                  disabled={syncing}
+                  onClick={() => handleGoogleSignIn(false)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-800 shadow-2xs transition hover:bg-stone-100 disabled:opacity-50"
+                >
+                  <LogIn className="h-3 w-3" />
+                  {syncing ? 'Connecting...' : 'Sign in with Google'}
+                </button>
+              ) : (
+                <span
+                  title="Add VITE_GOOGLE_CLIENT_ID to .env.local to enable Google Drive Sheets sync"
+                  className="rounded bg-stone-200/70 px-2 py-0.5 text-[10px] font-medium text-stone-500"
+                >
+                  Add Client ID for Drive Sync
+                </span>
+              )}
+            </>
+          )}
+        </div>
+
+        {/* One-tap Reconnect Banner on 1-hour OAuth Expiry */}
+        {sessionExpired && authMode === 'google' && (
+          <div className="flex items-center justify-between gap-2 border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900">
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+              Drive session expired
+            </span>
+            <button
+              type="button"
+              disabled={syncing}
+              onClick={() => handleGoogleSignIn(true)}
+              className="rounded-md bg-amber-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-amber-700"
+            >
+              Reconnect
+            </button>
+          </div>
+        )}
+
+        {/* Guest -> Google Import Prompt */}
+        {guestImportOffer && authMode === 'google' && (
+          <div className="flex items-center justify-between gap-2 border-b border-blue-200 bg-blue-50 px-4 py-2.5 text-xs text-blue-900">
+            <div className="min-w-0">
+              <p className="font-semibold">
+                Import {guestImportOffer.injuries.length} local Guest{' '}
+                {guestImportOffer.injuries.length === 1 ? 'injury' : 'injuries'}?
+              </p>
+              <p className="text-[10px] text-blue-700">
+                Copy them into your Google Sheet now.
+              </p>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setGuestImportOffer(null)}
+                className="rounded-md px-2 py-1 text-[11px] font-medium text-blue-700 hover:bg-blue-100"
+              >
+                Skip
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={handleImportGuestPins}
+                className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-700"
+              >
+                <Upload className="h-3 w-3" />
+                Import
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Sync Error Alert */}
+        {syncError && (
+          <div className="flex items-center justify-between gap-2 border-b border-red-200 bg-red-50 px-4 py-2 text-[11px] text-red-800">
+            <span className="truncate">{syncError}</span>
+            <button
+              type="button"
+              onClick={() => setSyncError(null)}
+              className="shrink-0 font-semibold underline"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {/* Dynamic Panel Content: Create Form | Edit Form | Detail + CheckIns | Filterable List */}
+        <div className="min-h-0 flex-1 overflow-hidden">
+          {pendingPin ? (
+            <InjuryForm
+              mode="create"
+              pendingPin={pendingPin}
+              saving={saving}
+              onSubmit={handleCreateInjury}
+              onCancel={() => {
+                setPendingPin(null);
+              }}
+            />
+          ) : editingInjury ? (
+            <InjuryForm
+              mode="edit"
+              existingInjury={editingInjury}
+              saving={saving}
+              onSubmit={handleUpdateInjury}
+              onCancel={() => setEditingInjuryId(null)}
+            />
+          ) : selectedInjury ? (
+            <InjuryDetailPanel
+              injury={selectedInjury}
+              checkIns={selectedCheckIns}
+              saving={saving}
+              onBack={() => setSelectedInjuryId(null)}
+              onEdit={() => setEditingInjuryId(selectedInjury.id)}
+              onQuickStatusChange={(st) => handleQuickStatusChange(selectedInjury, st)}
+              onDeleteInjury={() => handleDeleteInjury(selectedInjury.id)}
+              onAddCheckIn={(ci) => handleAddCheckIn(selectedInjury, ci)}
+              onDeleteCheckIn={handleDeleteCheckIn}
+            />
+          ) : (
+            <InjuryListPanel
+              injuries={injuries}
+              checkIns={checkIns}
+              selectedInjuryId={selectedInjuryId}
+              onSelectInjury={handleSelectInjury}
+              onStartPinMode={handleTogglePinMode}
+            />
+          )}
+        </div>
+
+        {/* Discreet Attribution Footer (Desktop) */}
+        <div className="hidden border-t border-stone-200/70 bg-stone-50/70 px-4 py-2 text-[10px] text-stone-400 md:block">
+          3D Anatomy: Z-Anatomy (CC BY-SA 4.0) / BodyParts3D (CC BY-SA 2.1 JP)
+        </div>
+        </div>
+      </aside>
+    </div>
+  );
+}

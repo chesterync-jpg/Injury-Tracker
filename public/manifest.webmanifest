@@ -1,0 +1,19 @@
+{
+  "name": "Kinetic3D Injury Tracker",
+  "short_name": "Kinetic3D",
+  "description": "Interactive 3D anatomical injury & calisthenics recovery tracker synced privately to your Google Drive.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "theme_color": "#f5f1eb",
+  "background_color": "#f5f1eb",
+  "icons": [
+    {
+      "src": "icons/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
