@@ -3,15 +3,14 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
-import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import {
   AnatomyHitInfo,
   AnatomyLayer,
   formatAnatomyName,
-  formatOpenAnatomyLabel,
   isEnvelopeTissue,
 } from '../lib/anatomyNaming';
+import { morphMaleToFemale, unmorphFemaleToMale } from '../lib/femaleMorph';
 import { getStylePreset } from '../lib/styles';
 import {
   BodySex,
@@ -21,12 +20,6 @@ import {
 } from '../types/injury';
 
 export type CameraPreset = 'front' | 'back' | 'left' | 'right' | 'upper' | 'reset';
-
-interface CatalogEntry {
-  key: string;
-  label: string;
-  system: string;
-}
 
 interface Viewport3DProps {
   bodySex: BodySex;
@@ -38,7 +31,7 @@ interface Viewport3DProps {
   showBones: boolean;
   showJoints: boolean;
   cameraPreset: { preset: CameraPreset; seq: number };
-  focusPoint: { x: number; y: number; z: number; seq: number } | null;
+  focusPoint: { x: number; y: number; z: number; layer?: AnatomyLayer; seq: number } | null;
   onPlacePin: (placement: PendingPinPlacement) => void;
   onSelectInjury: (id: string) => void;
   onHoverStructure?: (hit: AnatomyHitInfo | null) => void;
@@ -166,16 +159,13 @@ function createPushpinGroup(options: {
 }
 
 /**
- * Climbs the full 3D object parent hierarchy to resolve structure name
- * (Z-Anatomy `userData.za_name`, Open-Anatomy `userData.openAnatomyLabel`, or node name)
- * and its anatomy layer (`Muscle`, `Bone`, or `Joint`).
+ * Climbs the full 3D object parent hierarchy to resolve the authoritative Z-Anatomy
+ * structure name (`userData.za_name`, including `.l` / `.r` side markers) and
+ * its anatomy layer (`Muscle`, `Bone`, or `Joint`).
  */
-function resolveMeshMetadata(
-  obj: THREE.Object3D
-): { rawName: string; openAnatomyLabel?: string; layer: AnatomyLayer } | null {
+function resolveMeshMetadata(obj: THREE.Object3D): { rawName: string; layer: AnatomyLayer } | null {
   let curr: THREE.Object3D | null = obj;
   let zaNameFound = '';
-  let openLabelFound = '';
   let fallbackName = '';
   let foundLayer: AnatomyLayer | null = null;
 
@@ -183,46 +173,25 @@ function resolveMeshMetadata(
     if (!foundLayer && curr.userData?.anatomyLayer) {
       foundLayer = curr.userData.anatomyLayer as AnatomyLayer;
     }
-    if (
-      !openLabelFound &&
-      typeof curr.userData?.openAnatomyLabel === 'string' &&
-      curr.userData.openAnatomyLabel.trim()
-    ) {
-      openLabelFound = curr.userData.openAnatomyLabel.trim();
-    }
     if (!zaNameFound && typeof curr.userData?.za_name === 'string' && curr.userData.za_name.trim()) {
       zaNameFound = curr.userData.za_name.trim();
     }
     if (
       !fallbackName &&
       curr.name &&
-      !/^(scene|root|mesh|node|primitive|group|modelgroup|rawanatomy|maleroot|femaleroot|muscles|skeleton|joints|skin)/i.test(
+      !/^(scene|root|mesh|node|primitive|group|modelgroup|rawanatomy|maleroot|femaleroot)/i.test(
         curr.name
       )
     ) {
       fallbackName = curr.name.trim();
     }
-    if ((zaNameFound || openLabelFound) && foundLayer) break;
+    if (zaNameFound && foundLayer) break;
     curr = curr.parent;
   }
 
   const rawName = zaNameFound || fallbackName;
   if (!rawName || !foundLayer) return null;
-  return { rawName, openAnatomyLabel: openLabelFound || undefined, layer: foundLayer };
-}
-
-function resolveCatalogEntry(
-  obj: THREE.Object3D,
-  catalogMap: Map<string, CatalogEntry>
-): CatalogEntry | null {
-  let curr: THREE.Object3D | null = obj;
-  while (curr) {
-    if (curr.name && catalogMap.has(curr.name)) {
-      return catalogMap.get(curr.name) ?? null;
-    }
-    curr = curr.parent;
-  }
-  return null;
+  return { rawName, layer: foundLayer };
 }
 
 function resolvePinId(obj: THREE.Object3D): string | null {
@@ -234,6 +203,17 @@ function resolvePinId(obj: THREE.Object3D): string | null {
     curr = curr.parent;
   }
   return null;
+}
+
+function mapPinPositionForSex(
+  x: number,
+  y: number,
+  z: number,
+  layer: AnatomyLayer,
+  bodySex: BodySex
+): THREE.Vector3 {
+  const vec = new THREE.Vector3(x, y, z);
+  return bodySex === 'female' ? morphMaleToFemale(vec, layer === 'Muscle', vec) : vec;
 }
 
 export function Viewport3D({
@@ -265,7 +245,6 @@ export function Viewport3D({
     camera: THREE.PerspectiveCamera;
     controls: OrbitControls;
     renderer: THREE.WebGLRenderer;
-    gltfLoader: GLTFLoader;
     modelGroup: THREE.Group;
     maleRoot: THREE.Group;
     femaleRoot: THREE.Group;
@@ -275,23 +254,21 @@ export function Viewport3D({
     femaleMuscleGroup: THREE.Group;
     femaleBoneGroup: THREE.Group;
     femaleJointGroup: THREE.Group;
-    femaleSkinGroup: THREE.Group;
     pinsGroup: THREE.Group;
     muscleMaterial: THREE.MeshPhysicalMaterial;
     boneMaterial: THREE.MeshStandardMaterial;
     jointMaterial: THREE.MeshStandardMaterial;
-    skinContourMaterial: THREE.MeshPhysicalMaterial;
     hoverPin: THREE.Group;
     pendingPinGroup: THREE.Group;
     maleMuscleMeshes: Array<{ mesh: THREE.Mesh; isEnvelope: boolean }>;
     maleBoneMeshes: THREE.Mesh[];
     maleJointMeshes: THREE.Mesh[];
-    femaleMuscleMeshes: THREE.Mesh[];
+    femaleMuscleMeshes: Array<{ mesh: THREE.Mesh; isEnvelope: boolean }>;
     femaleBoneMeshes: THREE.Mesh[];
     femaleJointMeshes: THREE.Mesh[];
-    femaleSkinMeshes: THREE.Mesh[];
-    femaleLoaded: boolean;
-    femaleLoading: boolean;
+    femaleGeometries: THREE.BufferGeometry[];
+    maleLoaded: boolean;
+    femaleBuilt: boolean;
     cameraAnim: {
       active: boolean;
       startPos: THREE.Vector3;
@@ -323,6 +300,88 @@ export function Viewport3D({
     onPlacePin,
     onSelectInjury,
     onHoverStructure,
+  };
+
+  /**
+   * Builds the complete, anatomically accurate Female body by cloning our loaded
+   * Z-Anatomy male muscle/bone/joint hierarchy (preserving all 714 muscles, 575 bones,
+   * and 349 ligaments — including every head, face, neck, and shoulder muscle) and
+   * sculpting vertices through `morphMaleToFemale`.
+   */
+  const buildMorphedFemaleFromMale = (s: NonNullable<typeof stateRef.current>) => {
+    if (s.femaleBuilt || !s.maleLoaded) return;
+
+    s.modelGroup.updateMatrixWorld(true);
+    const invModelWorld = s.modelGroup.matrixWorld.clone().invert();
+
+    s.femaleRoot.scale.copy(s.maleRoot.scale);
+    s.femaleRoot.position.copy(s.maleRoot.position);
+    s.femaleRoot.quaternion.copy(s.maleRoot.quaternion);
+
+    const morphLayer = (
+      sourceGroup: THREE.Group,
+      targetGroup: THREE.Group,
+      layer: AnatomyLayer,
+      isMuscle: boolean,
+      material: THREE.Material
+    ) => {
+      const cloned = sourceGroup.clone(true);
+      cloned.userData.anatomyLayer = layer;
+      targetGroup.add(cloned);
+      s.femaleRoot.updateMatrixWorld(true);
+
+      const toModel = new THREE.Matrix4();
+      const fromModel = new THREE.Matrix4();
+      const v = new THREE.Vector3();
+
+      cloned.traverse((child) => {
+        if (!(child as THREE.Mesh).isMesh) return;
+        const mesh = child as THREE.Mesh;
+        const geom = mesh.geometry.clone();
+        s.femaleGeometries.push(geom);
+        mesh.geometry = geom;
+        mesh.material = material;
+        mesh.castShadow = layer !== 'Joint';
+        mesh.receiveShadow = true;
+
+        toModel.multiplyMatrices(invModelWorld, mesh.matrixWorld);
+        fromModel.copy(toModel).invert();
+
+        const posAttr = geom.attributes.position as THREE.BufferAttribute | undefined;
+        if (posAttr) {
+          for (let i = 0; i < posAttr.count; i++) {
+            v.fromBufferAttribute(posAttr, i).applyMatrix4(toModel);
+            morphMaleToFemale(v, isMuscle, v);
+            v.applyMatrix4(fromModel);
+            posAttr.setXYZ(i, v.x, v.y, v.z);
+          }
+          posAttr.needsUpdate = true;
+          geom.computeVertexNormals();
+          geom.computeBoundingBox();
+          geom.computeBoundingSphere();
+        }
+
+        if (isMuscle) {
+          const meta = resolveMeshMetadata(mesh);
+          const env = meta ? isEnvelopeTissue(meta.rawName) : false;
+          mesh.visible = !env;
+          s.femaleMuscleMeshes.push({ mesh, isEnvelope: env });
+        } else if (layer === 'Bone') {
+          s.femaleBoneMeshes.push(mesh);
+        } else {
+          s.femaleJointMeshes.push(mesh);
+        }
+      });
+    };
+
+    morphLayer(s.maleBoneGroup, s.femaleBoneGroup, 'Bone', false, s.boneMaterial);
+    morphLayer(s.maleMuscleGroup, s.femaleMuscleGroup, 'Muscle', true, s.muscleMaterial);
+    morphLayer(s.maleJointGroup, s.femaleJointGroup, 'Joint', false, s.jointMaterial);
+
+    s.femaleMuscleGroup.visible = propsRef.current.muscleOpacity > 0.02;
+    s.femaleBoneGroup.visible = propsRef.current.showBones;
+    s.femaleJointGroup.visible = propsRef.current.showJoints;
+    s.femaleBuilt = true;
   };
 
   // Mount Three.js scene once
@@ -454,7 +513,7 @@ export function Viewport3D({
     maleJointGroup.userData.anatomyLayer = 'Joint';
     maleRoot.add(maleJointGroup);
 
-    // Female root (open-anatomy-3d, lazy-loaded on first toggle)
+    // Female root (full Z-Anatomy sculpt, built lazily on first switch to Female)
     const femaleRoot = new THREE.Group();
     femaleRoot.name = 'femaleRoot';
     femaleRoot.visible = propsRef.current.bodySex === 'female';
@@ -471,10 +530,6 @@ export function Viewport3D({
     const femaleJointGroup = new THREE.Group();
     femaleJointGroup.userData.anatomyLayer = 'Joint';
     femaleRoot.add(femaleJointGroup);
-
-    const femaleSkinGroup = new THREE.Group();
-    femaleSkinGroup.name = 'femaleSkinGroup';
-    femaleRoot.add(femaleSkinGroup);
 
     const pinsGroup = new THREE.Group();
     pinsGroup.name = 'pinsGroup';
@@ -505,16 +560,6 @@ export function Viewport3D({
       metalness: WARM_CLAY.materials.joint.metalness,
     });
 
-    const skinContourMaterial = new THREE.MeshPhysicalMaterial({
-      color: new THREE.Color('#e8d8cd'),
-      transparent: true,
-      opacity: 0.14,
-      depthWrite: false,
-      roughness: 0.85,
-      metalness: 0,
-      side: THREE.FrontSide,
-    });
-
     // Translucent miniature blue `📍` pushpin preview for hover in Pin Placement Mode
     const hoverPin = createPushpinGroup({
       color: '#2563eb',
@@ -542,10 +587,10 @@ export function Viewport3D({
     const maleMuscleMeshes: Array<{ mesh: THREE.Mesh; isEnvelope: boolean }> = [];
     const maleBoneMeshes: THREE.Mesh[] = [];
     const maleJointMeshes: THREE.Mesh[] = [];
-    const femaleMuscleMeshes: THREE.Mesh[] = [];
+    const femaleMuscleMeshes: Array<{ mesh: THREE.Mesh; isEnvelope: boolean }> = [];
     const femaleBoneMeshes: THREE.Mesh[] = [];
     const femaleJointMeshes: THREE.Mesh[] = [];
-    const femaleSkinMeshes: THREE.Mesh[] = [];
+    const femaleGeometries: THREE.BufferGeometry[] = [];
 
     const cameraAnim = {
       active: false,
@@ -560,14 +605,12 @@ export function Viewport3D({
     dracoLoader.setDecoderPath(`${import.meta.env.BASE_URL}draco/`);
     const gltfLoader = new GLTFLoader();
     gltfLoader.setDRACOLoader(dracoLoader);
-    gltfLoader.setMeshoptDecoder(MeshoptDecoder);
 
-    stateRef.current = {
+    const currentState = {
       scene,
       camera,
       controls,
       renderer,
-      gltfLoader,
       modelGroup,
       maleRoot,
       femaleRoot,
@@ -577,12 +620,10 @@ export function Viewport3D({
       femaleMuscleGroup,
       femaleBoneGroup,
       femaleJointGroup,
-      femaleSkinGroup,
       pinsGroup,
       muscleMaterial,
       boneMaterial,
       jointMaterial,
-      skinContourMaterial,
       hoverPin,
       pendingPinGroup,
       maleMuscleMeshes,
@@ -591,11 +632,12 @@ export function Viewport3D({
       femaleMuscleMeshes,
       femaleBoneMeshes,
       femaleJointMeshes,
-      femaleSkinMeshes,
-      femaleLoaded: false,
-      femaleLoading: false,
+      femaleGeometries,
+      maleLoaded: false,
+      femaleBuilt: false,
       cameraAnim,
     };
+    stateRef.current = currentState;
 
     const modelBase = `${import.meta.env.BASE_URL}models/z-anatomy/`;
     let cancelled = false;
@@ -668,9 +710,17 @@ export function Viewport3D({
 
         maleBoneGroup.visible = propsRef.current.showBones;
         maleJointGroup.visible = propsRef.current.showJoints;
-        if (propsRef.current.bodySex === 'male') {
-          setLoadingText('');
+        currentState.maleLoaded = true;
+
+        // If the user persisted Female mode in localStorage, sculpt immediately after male loads
+        if (propsRef.current.bodySex === 'female') {
+          setLoadingText('Sculpting Female 3D Anatomy...');
+          buildMorphedFemaleFromMale(currentState);
+          femaleRoot.visible = true;
+          maleRoot.visible = false;
         }
+
+        setLoadingText('');
       } catch (err) {
         if (!cancelled) {
           console.error('Failed to load Z-Anatomy models:', err);
@@ -705,14 +755,9 @@ export function Viewport3D({
       const activeJointGroup = isFemale ? femaleJointGroup : maleJointGroup;
 
       if (propsRef.current.muscleOpacity > 0.05 && activeMuscleGroup.visible) {
-        if (isFemale) {
-          for (const m of femaleMuscleMeshes) {
-            if (m.visible) targets.push(m);
-          }
-        } else {
-          for (const entry of maleMuscleMeshes) {
-            if (entry.mesh.visible) targets.push(entry.mesh);
-          }
+        const list = isFemale ? femaleMuscleMeshes : maleMuscleMeshes;
+        for (const entry of list) {
+          if (entry.mesh.visible) targets.push(entry.mesh);
         }
       }
       if (propsRef.current.showBones && activeBoneGroup.visible) {
@@ -730,7 +775,9 @@ export function Viewport3D({
       return targets;
     };
 
-    const raycastAnatomy = (e: PointerEvent): AnatomyHitInfo | null => {
+    const raycastAnatomy = (
+      e: PointerEvent
+    ): { hitInfo: AnatomyHitInfo; surfacePoint: THREE.Vector3 } | null => {
       if (!setRaycasterFromEvent(e)) return null;
       const targets = getPickableAnatomyMeshes();
       if (targets.length === 0) return null;
@@ -739,19 +786,25 @@ export function Viewport3D({
       for (const hit of hits) {
         const meta = resolveMeshMetadata(hit.object);
         if (!meta) continue;
-        const local = modelGroup.worldToLocal(hit.point.clone());
-        const formatted = meta.openAnatomyLabel
-          ? formatOpenAnatomyLabel(meta.rawName, meta.openAnatomyLabel)
-          : formatAnatomyName(meta.rawName);
+        const surfacePoint = modelGroup.worldToLocal(hit.point.clone());
+        // Store canonical male-space coordinates so pins stay glued across Male ↔ Female toggles
+        const canonical =
+          propsRef.current.bodySex === 'female'
+            ? unmorphFemaleToMale(surfacePoint, meta.layer === 'Muscle')
+            : surfacePoint;
+        const formatted = formatAnatomyName(meta.rawName);
         return {
-          rawName: meta.rawName,
-          displayName: formatted.displayName,
-          side: formatted.side,
-          layer: meta.layer,
-          localPoint: {
-            x: Number(local.x.toFixed(4)),
-            y: Number(local.y.toFixed(4)),
-            z: Number(local.z.toFixed(4)),
+          surfacePoint,
+          hitInfo: {
+            rawName: meta.rawName,
+            displayName: formatted.displayName,
+            side: formatted.side,
+            layer: meta.layer,
+            localPoint: {
+              x: Number(canonical.x.toFixed(4)),
+              y: Number(canonical.y.toFixed(4)),
+              z: Number(canonical.z.toFixed(4)),
+            },
           },
         };
       }
@@ -781,20 +834,22 @@ export function Viewport3D({
 
       if (propsRef.current.pinMode) {
         setHoveredPinTooltip(null);
-        const hit = raycastAnatomy(e);
-        if (hit) {
-          hoverPin.position.set(hit.localPoint.x, hit.localPoint.y, hit.localPoint.z);
+        const result = raycastAnatomy(e);
+        if (result) {
+          const sp = result.surfacePoint;
+          hoverPin.position.copy(sp);
           hoverPin.quaternion.setFromUnitVectors(
             UP_AXIS,
-            computePushpinDirection(hit.localPoint.x, hit.localPoint.y, hit.localPoint.z)
+            computePushpinDirection(sp.x, sp.y, sp.z)
           );
           hoverPin.visible = true;
           renderer.domElement.style.cursor = 'crosshair';
+          propsRef.current.onHoverStructure?.(result.hitInfo);
         } else {
           hoverPin.visible = false;
           renderer.domElement.style.cursor = 'grab';
+          propsRef.current.onHoverStructure?.(null);
         }
-        propsRef.current.onHoverStructure?.(hit);
       } else {
         hoverPin.visible = false;
         propsRef.current.onHoverStructure?.(null);
@@ -823,8 +878,9 @@ export function Viewport3D({
       if (dist > DRAG_THRESHOLD_PX) return;
 
       if (propsRef.current.pinMode) {
-        const hit = raycastAnatomy(e);
-        if (hit) {
+        const result = raycastAnatomy(e);
+        if (result) {
+          const hit = result.hitInfo;
           propsRef.current.onPlacePin({
             bodyPart: hit.displayName,
             rawMeshName: hit.rawName,
@@ -877,7 +933,6 @@ export function Viewport3D({
           cameraAnim.active = false;
         }
       }
-      // Keep selection halo rings facing the camera
       for (const child of pinsGroup.children) {
         const ring = child.getObjectByName('pinHalo');
         if (ring) ring.lookAt(camera.position);
@@ -903,10 +958,12 @@ export function Viewport3D({
       dracoLoader.dispose();
       pmrem.dispose();
       envTex.dispose();
+      for (const g of femaleGeometries) {
+        g.dispose();
+      }
       muscleMaterial.dispose();
       boneMaterial.dispose();
       jointMaterial.dispose();
-      skinContourMaterial.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
@@ -915,150 +972,29 @@ export function Viewport3D({
     };
   }, []);
 
-  // Toggle Male/Female visibility and lazy-load Female model on first use
+  // Toggle Male/Female visibility and lazily sculpt Female model from loaded Z-Anatomy
   useEffect(() => {
     const s = stateRef.current;
     if (!s) return;
 
-    s.maleRoot.visible = bodySex === 'male';
-    s.femaleRoot.visible = bodySex === 'female';
-
-    if (bodySex !== 'female' || s.femaleLoaded || s.femaleLoading) {
-      if (bodySex === 'male' && s.maleMuscleMeshes.length > 0) {
+    if (bodySex === 'female' && s.maleLoaded && !s.femaleBuilt) {
+      setLoadingText('Sculpting Female 3D Anatomy...');
+      // Yield one frame so the loading badge renders cleanly before vertex sculpting
+      const timer = window.setTimeout(() => {
+        if (stateRef.current !== s) return;
+        buildMorphedFemaleFromMale(s);
+        s.maleRoot.visible = false;
+        s.femaleRoot.visible = true;
         setLoadingText('');
-      }
-      return;
+      }, 16);
+      return () => window.clearTimeout(timer);
     }
 
-    s.femaleLoading = true;
-    setLoadError(null);
-    setLoadingText('Loading Female 3D Anatomy...');
-
-    const base = `${import.meta.env.BASE_URL}models/open-anatomy/`;
-
-    Promise.all([
-      s.gltfLoader.loadAsync(`${base}anatomy-female.glb`),
-      fetch(`${base}catalog.json`).then((r) => {
-        if (!r.ok) throw new Error(`Failed to load female catalog (${r.status})`);
-        return r.json() as Promise<CatalogEntry[]>;
-      }),
-    ])
-      .then(([gltf, catalog]) => {
-        if (stateRef.current !== s) return;
-
-        const catalogMap = new Map<string, CatalogEntry>();
-        for (const entry of catalog) {
-          catalogMap.set(entry.key, entry);
-        }
-
-        const meshesToClassify: Array<{ mesh: THREE.Mesh; entry: CatalogEntry | null }> = [];
-        gltf.scene.traverse((child) => {
-          if ((child as THREE.Mesh).isMesh) {
-            const mesh = child as THREE.Mesh;
-            meshesToClassify.push({
-              mesh,
-              entry: resolveCatalogEntry(mesh, catalogMap),
-            });
-          }
-        });
-
-        // Attach scene under femaleRoot temporarily? Better: reparent classified meshes
-        // into layer groups while preserving world transforms.
-        gltf.scene.updateMatrixWorld(true);
-        const femaleMuscRaw = new THREE.Group();
-        const femaleBoneRaw = new THREE.Group();
-        const femaleJointRaw = new THREE.Group();
-        const femaleSkinRaw = new THREE.Group();
-
-        for (const { mesh, entry } of meshesToClassify) {
-          if (!entry) {
-            mesh.visible = false;
-            continue;
-          }
-
-          if (entry.system === 'muscles') {
-            mesh.material = s.muscleMaterial;
-            mesh.castShadow = true;
-            mesh.receiveShadow = true;
-            mesh.userData.anatomyLayer = 'Muscle';
-            mesh.userData.openAnatomyLabel = entry.label;
-            mesh.name = entry.key;
-            femaleMuscRaw.attach(mesh);
-            s.femaleMuscleMeshes.push(mesh);
-          } else if (entry.system === 'skeleton') {
-            mesh.material = s.boneMaterial;
-            mesh.castShadow = true;
-            mesh.receiveShadow = true;
-            mesh.userData.anatomyLayer = 'Bone';
-            mesh.userData.openAnatomyLabel = entry.label;
-            mesh.name = entry.key;
-            femaleBoneRaw.attach(mesh);
-            s.femaleBoneMeshes.push(mesh);
-          } else if (entry.system === 'joints') {
-            mesh.material = s.jointMaterial;
-            mesh.castShadow = false;
-            mesh.receiveShadow = true;
-            mesh.userData.anatomyLayer = 'Joint';
-            mesh.userData.openAnatomyLabel = entry.label;
-            mesh.name = entry.key;
-            femaleJointRaw.attach(mesh);
-            s.femaleJointMeshes.push(mesh);
-          } else if (entry.system === 'skin') {
-            mesh.material = s.skinContourMaterial;
-            mesh.castShadow = false;
-            mesh.receiveShadow = false;
-            mesh.renderOrder = 2;
-            mesh.name = entry.key;
-            femaleSkinRaw.attach(mesh);
-            s.femaleSkinMeshes.push(mesh);
-          } else {
-            // Hide organs, vessels, nerves for clean MSK Warm Studio Clay look
-            mesh.visible = false;
-          }
-        }
-
-        s.femaleMuscleGroup.add(femaleMuscRaw);
-        s.femaleBoneGroup.add(femaleBoneRaw);
-        s.femaleJointGroup.add(femaleJointRaw);
-        s.femaleSkinGroup.add(femaleSkinRaw);
-
-        // Normalize female model to match maleRoot height (1.82), feet at y = 0, centered X/Z
-        s.femaleRoot.updateMatrixWorld(true);
-        const box = new THREE.Box3();
-        for (const m of s.femaleMuscleMeshes) box.expandByObject(m);
-        for (const m of s.femaleBoneMeshes) box.expandByObject(m);
-
-        const size = new THREE.Vector3();
-        const center = new THREE.Vector3();
-        box.getSize(size);
-        box.getCenter(center);
-
-        const scale = size.y > 0 ? 1.82 / size.y : 1;
-        s.femaleRoot.scale.setScalar(scale);
-        s.femaleRoot.position.set(
-          -center.x * scale,
-          -box.min.y * scale,
-          -center.z * scale
-        );
-        s.modelGroup.updateMatrixWorld(true);
-
-        // Apply current layer visibility immediately
-        s.femaleMuscleGroup.visible = propsRef.current.muscleOpacity > 0.02;
-        s.femaleBoneGroup.visible = propsRef.current.showBones;
-        s.femaleJointGroup.visible = propsRef.current.showJoints;
-        s.femaleSkinGroup.visible = propsRef.current.muscleOpacity > 0.05;
-
-        s.femaleLoaded = true;
-        s.femaleLoading = false;
-        setLoadingText('');
-      })
-      .catch((err) => {
-        if (stateRef.current !== s) return;
-        s.femaleLoading = false;
-        console.error('Failed to load female anatomy model:', err);
-        setLoadingText('');
-        setLoadError(err instanceof Error ? err.message : 'Failed to load female 3D anatomy');
-      });
+    s.maleRoot.visible = bodySex === 'male';
+    s.femaleRoot.visible = bodySex === 'female' && s.femaleBuilt;
+    if (s.maleLoaded && (bodySex === 'male' || s.femaleBuilt)) {
+      setLoadingText('');
+    }
   }, [bodySex]);
 
   // Sync Anatomy Layers across both Male & Female roots
@@ -1077,18 +1013,24 @@ export function Viewport3D({
     s.femaleBoneGroup.visible = showBones;
     s.maleJointGroup.visible = showJoints;
     s.femaleJointGroup.visible = showJoints;
-    s.femaleSkinGroup.visible = muscleOpacity > 0.05;
   }, [muscleOpacity, showBones, showJoints]);
 
-  // Sync pending pin marker
+  // Sync pending pin marker (mapped smoothly across Male ↔ Female)
   useEffect(() => {
     const s = stateRef.current;
     if (!s) return;
     if (pendingPin) {
-      s.pendingPinGroup.position.set(pendingPin.posX, pendingPin.posY, pendingPin.posZ);
+      const renderPos = mapPinPositionForSex(
+        pendingPin.posX,
+        pendingPin.posY,
+        pendingPin.posZ,
+        pendingPin.layer,
+        bodySex
+      );
+      s.pendingPinGroup.position.copy(renderPos);
       s.pendingPinGroup.quaternion.setFromUnitVectors(
         UP_AXIS,
-        computePushpinDirection(pendingPin.posX, pendingPin.posY, pendingPin.posZ)
+        computePushpinDirection(renderPos.x, renderPos.y, renderPos.z)
       );
       s.pendingPinGroup.visible = true;
     } else {
@@ -1097,9 +1039,9 @@ export function Viewport3D({
     if (!pinMode) {
       s.hoverPin.visible = false;
     }
-  }, [pendingPin, pinMode]);
+  }, [pendingPin, pinMode, bodySex]);
 
-  // Sync saved 3D `📍` injury pushpins in modelGroup local coordinates
+  // Sync saved 3D `📍` injury pushpins mapped accurately onto the active Male/Female surface
   useEffect(() => {
     const s = stateRef.current;
     if (!s) return;
@@ -1129,6 +1071,14 @@ export function Viewport3D({
         ? 0.007
         : 0.0085;
 
+      const renderPos = mapPinPositionForSex(
+        injury.posX,
+        injury.posY,
+        injury.posZ,
+        injury.layer,
+        bodySex
+      );
+
       const pinHolder = createPushpinGroup({
         color: visual.hex,
         opacity: visual.opacity,
@@ -1136,15 +1086,15 @@ export function Viewport3D({
         selected: isSelected,
         injuryId: injury.id,
       });
-      pinHolder.position.set(injury.posX, injury.posY, injury.posZ);
+      pinHolder.position.copy(renderPos);
       pinHolder.quaternion.setFromUnitVectors(
         UP_AXIS,
-        computePushpinDirection(injury.posX, injury.posY, injury.posZ)
+        computePushpinDirection(renderPos.x, renderPos.y, renderPos.z)
       );
 
       s.pinsGroup.add(pinHolder);
     }
-  }, [injuries, selectedInjuryId]);
+  }, [injuries, selectedInjuryId, bodySex]);
 
   // Smooth camera preset transitions
   useEffect(() => {
@@ -1169,13 +1119,19 @@ export function Viewport3D({
     s.cameraAnim.active = true;
   }, [cameraPreset]);
 
-  // Focus camera gently toward a selected injury pin
+  // Focus camera gently toward a selected injury pin (mapped for active Male/Female body)
   useEffect(() => {
     const s = stateRef.current;
     if (!s || !focusPoint) return;
 
-    const target = new THREE.Vector3(focusPoint.x, focusPoint.y, focusPoint.z);
-    const radial = new THREE.Vector3(focusPoint.x, 0, focusPoint.z);
+    const target = mapPinPositionForSex(
+      focusPoint.x,
+      focusPoint.y,
+      focusPoint.z,
+      focusPoint.layer ?? 'Muscle',
+      bodySex
+    );
+    const radial = new THREE.Vector3(target.x, 0, target.z);
     if (radial.lengthSq() < 0.002) {
       radial.set(0, 0, 1);
     } else {
@@ -1192,7 +1148,7 @@ export function Viewport3D({
     s.cameraAnim.endTarget.copy(target);
     s.cameraAnim.progress = 0;
     s.cameraAnim.active = true;
-  }, [focusPoint]);
+  }, [focusPoint, bodySex]);
 
   return (
     <div

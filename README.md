@@ -3,7 +3,7 @@
 Interactive 3D anatomical injury and calisthenics recovery tracker rendered in a **Warm Studio Clay** Light Studio aesthetic, synced privately to each athlete's own Google Drive (`Kinetic3D_Injury_Log` Google Sheet) with full Guest/Offline Mode and PWA caching.
 
 ## Features
-- **3D Warm Studio Clay Anatomy (Male & Female)**: Bundled Z-Anatomy male model (`public/models/z-anatomy/`, Draco) and `open-anatomy-3d` female model (`public/models/open-anatomy/`, Meshopt, lazy-loaded) with Muscle Opacity slider (`0%–100%`), Bone & Joint toggles, and Left/Right athlete-friendly `bodyPart` auto-detection.
+- **3D Warm Studio Clay Anatomy (Male & Female)**: Bundled Draco-compressed Z-Anatomy muscles (714), bones (575), and optional ligaments/joints (349) (`public/models/z-anatomy/`). Switching to **Female** applies a smooth anatomical proportion sculpt (`src/lib/femaleMorph.ts`) directly to the full Z-Anatomy mesh hierarchy — preserving every head, face, neck, shoulder, chest, limb, and skeletal structure with exact bidirectional pin alignment.
 - **Miniature `📍` Pushpins & Pin Placement Mode**: Sleek glossy round-headed pushpins anchored by metallic needle tips with mobile touch hitboxes, unified `PointerEvents` (`30px` drag-vs-click threshold), translucent blue preview pushpin, raycasting through hidden/transparent muscles onto bones, and `modelGroup.worldToLocal` coordinate locking.
 - **Calendar Day-View**: Pick any day on the calendar (with Active/Healing dot indicators) to view only injuries that were Active or Healing on that specific date, reconstructed from each injury's `CheckIns` timeline.
 - **Persistent Private Google Drive Sync**: OAuth 2.0 (`https://www.googleapis.com/auth/drive.file` only) auto-creates a two-tab Google Sheet (`Injuries` + `CheckIns`) in the user's own Drive, with local session/cache persistence, silent background token refresh (`prompt: 'none'` + email hint), tab-focus re-sync, Guest-to-Google import prompt, and one-tap reconnect fallback.
@@ -29,5 +29,4 @@ Interactive 3D anatomical injury and calisthenics recovery tracker rendered in a
 
 ## 3D Model Attribution
 - **Z-Anatomy** — The open source atlas of anatomy (**CC BY-SA 4.0**)
-- **open-anatomy-3d** — Female anatomy GLB & catalog (**CC BY 4.0**, adapted from BodyParts3D, HuBMAP Human Reference Atlas, and MakeHuman CC0)
 - **BodyParts3D** — The Database Center for Life Science (**CC BY-SA 2.1 Japan**)

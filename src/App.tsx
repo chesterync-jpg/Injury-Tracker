@@ -23,7 +23,7 @@ import { CalendarDayPicker } from './components/CalendarDayPicker';
 import { InjuryForm } from './components/InjuryForm';
 import { InjuryDetailPanel } from './components/InjuryDetailPanel';
 import { InjuryListPanel } from './components/InjuryListPanel';
-import { AnatomyHitInfo } from './lib/anatomyNaming';
+import { AnatomyHitInfo, AnatomyLayer } from './lib/anatomyNaming';
 import { formatDisplayDate, getActiveAndHealingForDate } from './lib/injuryHistory';
 import {
   BodySex,
@@ -111,6 +111,7 @@ export default function App() {
     x: number;
     y: number;
     z: number;
+    layer?: AnatomyLayer;
     seq: number;
   } | null>(null);
 
@@ -490,6 +491,7 @@ export default function App() {
       x: injury.posX,
       y: injury.posY,
       z: injury.posZ,
+      layer: injury.layer,
       seq: (prev?.seq ?? 0) + 1,
     }));
   };
@@ -996,7 +998,7 @@ export default function App() {
         {/* Discreet Attribution Footer (Desktop) */}
         <div className="hidden border-t border-stone-200/70 bg-stone-50/70 px-4 py-2 text-[10px] text-stone-400 md:block">
           <div className="flex items-center justify-between gap-2">
-            <span>Z-Anatomy (CC BY-SA 4.0) · open-anatomy-3d (CC BY 4.0)</span>
+            <span>Z-Anatomy (CC BY-SA 4.0) / BodyParts3D (CC BY-SA 2.1 JP)</span>
             <a
               href={`${import.meta.env.BASE_URL}privacy.html`}
               target="_blank"
