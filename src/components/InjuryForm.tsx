@@ -17,6 +17,7 @@ interface InjuryFormProps {
   mode: 'create' | 'edit';
   pendingPin?: PendingPinPlacement | null;
   existingInjury?: InjuryRecord | null;
+  defaultDate?: string;
   saving: boolean;
   onSubmit: (record: InjuryRecord) => Promise<void> | void;
   onCancel: () => void;
@@ -28,6 +29,7 @@ export function InjuryForm({
   mode,
   pendingPin,
   existingInjury,
+  defaultDate,
   saving,
   onSubmit,
   onCancel,
@@ -35,7 +37,7 @@ export function InjuryForm({
   const [bodyPart, setBodyPart] = useState(
     existingInjury?.bodyPart ?? pendingPin?.bodyPart ?? ''
   );
-  const [date, setDate] = useState(existingInjury?.date ?? getTodayIso());
+  const [date, setDate] = useState(existingInjury?.date ?? defaultDate ?? getTodayIso());
   const [nature, setNature] = useState(existingInjury?.nature ?? 'Tendonitis');
   const [severity, setSeverity] = useState(existingInjury?.severity ?? 5);
   const [duration, setDuration] = useState(existingInjury?.duration ?? '1 week');

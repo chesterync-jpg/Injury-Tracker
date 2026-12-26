@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  Calendar as CalendarIcon,
   ChevronDown,
   ChevronUp,
   Cloud,
@@ -15,13 +16,17 @@ import {
   RotateCcw,
   ShieldCheck,
   Upload,
+  X,
 } from 'lucide-react';
 import { CameraPreset, Viewport3D } from './components/Viewport3D';
+import { CalendarDayPicker } from './components/CalendarDayPicker';
 import { InjuryForm } from './components/InjuryForm';
 import { InjuryDetailPanel } from './components/InjuryDetailPanel';
 import { InjuryListPanel } from './components/InjuryListPanel';
 import { AnatomyHitInfo } from './lib/anatomyNaming';
+import { formatDisplayDate, getActiveAndHealingForDate } from './lib/injuryHistory';
 import {
+  BodySex,
   CheckInRecord,
   InjuryRecord,
   InjuryStatus,
@@ -30,6 +35,7 @@ import {
 import {
   clearGuestData,
   clearSheetCache,
+  loadGoogleSession,
   loadGuestData,
   loadSheetCache,
   saveGuestData,
@@ -44,12 +50,20 @@ import {
   deleteCheckInRow,
   deleteInjuryAndCheckIns,
   fetchAllSheetData,
+  fetchAndPersistUserEmail,
   findOrCreateSpreadsheet,
   getSpreadsheetUrl,
+  hasValidAccessToken,
   isGoogleAuthConfigured,
+  isTokenExpiringSoon,
   requestGoogleAccessToken,
+  startProactiveRefreshTimer,
+  stopProactiveRefreshTimer,
+  trySilentGoogleRefresh,
   updateInjuryRow,
 } from './services/googleDriveService';
+
+const BODY_SEX_STORAGE_KEY = 'kinetic3d_body_sex_v1';
 
 type AuthMode = 'guest' | 'google';
 type DrawerHeight = 'collapsed' | 'half' | 'expanded';
@@ -73,6 +87,15 @@ export default function App() {
   const [showPrivacyModal, setShowPrivacyModal] = useState<boolean>(false);
 
   // 3D Viewport & Anatomy Layer state
+  const [bodySex, setBodySex] = useState<BodySex>(() => {
+    try {
+      const saved = localStorage.getItem(BODY_SEX_STORAGE_KEY);
+      return saved === 'female' ? 'female' : 'male';
+    } catch {
+      return 'male';
+    }
+  });
+  const [selectedDate, setSelectedDate] = useState<string | null>(null);
   const [pinMode, setPinMode] = useState<boolean>(false);
   const [pendingPin, setPendingPin] = useState<PendingPinPlacement | null>(null);
   const [hoverStructure, setHoverStructure] = useState<AnatomyHitInfo | null>(null);
@@ -98,20 +121,12 @@ export default function App() {
 
   const googleConfigured = isGoogleAuthConfigured();
 
-  // Initialize from Guest localStorage (or cached Sheet preview if present)
-  useEffect(() => {
-    const guest = loadGuestData();
-    const cached = loadSheetCache();
-    if (cached && cached.injuries.length > 0 && guest.injuries.length === 0) {
-      setInjuries(cached.injuries);
-      setCheckIns(cached.checkIns);
-      setSpreadsheetId(cached.spreadsheetId);
-      setAuthMode('google');
-      setSessionExpired(true); // Cached view until user taps one-tap reconnect
-    } else {
-      setInjuries(guest.injuries);
-      setCheckIns(guest.checkIns);
-      setAuthMode('guest');
+  const handleChangeBodySex = useCallback((next: BodySex) => {
+    setBodySex(next);
+    try {
+      localStorage.setItem(BODY_SEX_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
     }
   }, []);
 
@@ -131,6 +146,126 @@ export default function App() {
     []
   );
 
+  const syncSheetById = useCallback(
+    async (sheetId: string, options: { allowInteractiveFallback?: boolean; silent?: boolean } = {}) => {
+      if (!options.silent) {
+        setSyncError(null);
+        setSyncing(true);
+      }
+      try {
+        const sheetData = await fetchAllSheetData(sheetId, {
+          allowInteractiveFallback: options.allowInteractiveFallback,
+        });
+        setInjuries(sheetData.injuries);
+        setCheckIns(sheetData.checkIns);
+        setSessionExpired(false);
+        saveSheetCache({
+          spreadsheetId: sheetId,
+          injuries: sheetData.injuries,
+          checkIns: sheetData.checkIns,
+          syncedAt: new Date().toISOString(),
+        });
+      } catch (err) {
+        if (err instanceof AuthExpiredError) {
+          setSessionExpired(true);
+        } else if (!options.silent) {
+          setSyncError(err instanceof Error ? err.message : 'Failed to sync from Google Sheets.');
+        }
+      } finally {
+        if (!options.silent) {
+          setSyncing(false);
+        }
+      }
+    },
+    []
+  );
+
+  // Initialize from persistent Google session / cache or Guest localStorage
+  useEffect(() => {
+    const guest = loadGuestData();
+    const cached = loadSheetCache();
+    const savedSession = loadGoogleSession();
+    const activeSheetId = savedSession?.spreadsheetId ?? cached?.spreadsheetId ?? null;
+
+    if (savedSession?.connected && activeSheetId) {
+      setInjuries(cached?.injuries ?? []);
+      setCheckIns(cached?.checkIns ?? []);
+      setSpreadsheetId(activeSheetId);
+      setAuthMode('google');
+      setSessionExpired(false); // Optimistic while restoring/refreshing silently
+
+      let cancelled = false;
+      const restore = async () => {
+        if (hasValidAccessToken()) {
+          startProactiveRefreshTimer(
+            () => {
+              setSessionExpired(false);
+              void syncSheetById(activeSheetId, { silent: true });
+            },
+            () => setSessionExpired(true)
+          );
+          await syncSheetById(activeSheetId, { silent: true });
+          return;
+        }
+        const refreshed = await trySilentGoogleRefresh();
+        if (cancelled) return;
+        if (refreshed) {
+          startProactiveRefreshTimer(
+            () => {
+              setSessionExpired(false);
+              void syncSheetById(activeSheetId, { silent: true });
+            },
+            () => setSessionExpired(true)
+          );
+          await syncSheetById(activeSheetId, { silent: true });
+        } else {
+          setSessionExpired(true);
+        }
+      };
+
+      void restore();
+      return () => {
+        cancelled = true;
+        stopProactiveRefreshTimer();
+      };
+    }
+
+    if (cached && cached.injuries.length > 0 && guest.injuries.length === 0) {
+      setInjuries(cached.injuries);
+      setCheckIns(cached.checkIns);
+      setSpreadsheetId(cached.spreadsheetId);
+      setAuthMode('google');
+      setSessionExpired(true);
+    } else {
+      setInjuries(guest.injuries);
+      setCheckIns(guest.checkIns);
+      setAuthMode('guest');
+    }
+  }, [syncSheetById]);
+
+  // Auto-refresh token & Sheet whenever the user returns to the app tab/PWA
+  useEffect(() => {
+    if (authMode !== 'google' || !spreadsheetId) return;
+
+    const handleVisibility = async () => {
+      if (document.visibilityState !== 'visible') return;
+      if (isTokenExpiringSoon()) {
+        const ok = await trySilentGoogleRefresh();
+        if (ok) {
+          setSessionExpired(false);
+          await syncSheetById(spreadsheetId, { silent: true });
+        } else {
+          setSessionExpired(true);
+        }
+      } else {
+        await syncSheetById(spreadsheetId, { silent: true });
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, [authMode, spreadsheetId, syncSheetById]);
+
   // Sign in or reconnect with Google OAuth (drive.file only)
   const handleGoogleSignIn = async (isReconnect = false) => {
     setSyncError(null);
@@ -138,6 +273,9 @@ export default function App() {
     try {
       await requestGoogleAccessToken(isReconnect ? '' : 'select_account');
       setSessionExpired(false);
+
+      // Fetch user email strictly as a local hint for future silent refreshes
+      void fetchAndPersistUserEmail();
 
       const { spreadsheetId: sheetId } = await findOrCreateSpreadsheet();
       setSpreadsheetId(sheetId);
@@ -152,6 +290,14 @@ export default function App() {
         checkIns: sheetData.checkIns,
         syncedAt: new Date().toISOString(),
       });
+
+      startProactiveRefreshTimer(
+        () => {
+          setSessionExpired(false);
+          void syncSheetById(sheetId, { silent: true });
+        },
+        () => setSessionExpired(true)
+      );
 
       // Offer to import local Guest Mode pins if any exist
       const localGuest = loadGuestData();
@@ -171,27 +317,7 @@ export default function App() {
 
   const handleRefreshSheet = async () => {
     if (authMode !== 'google' || !spreadsheetId) return;
-    setSyncError(null);
-    setSyncing(true);
-    try {
-      const sheetData = await fetchAllSheetData(spreadsheetId);
-      setInjuries(sheetData.injuries);
-      setCheckIns(sheetData.checkIns);
-      saveSheetCache({
-        spreadsheetId,
-        injuries: sheetData.injuries,
-        checkIns: sheetData.checkIns,
-        syncedAt: new Date().toISOString(),
-      });
-    } catch (err) {
-      if (err instanceof AuthExpiredError) {
-        setSessionExpired(true);
-      } else {
-        setSyncError(err instanceof Error ? err.message : 'Failed to sync from Google Sheets.');
-      }
-    } finally {
-      setSyncing(false);
-    }
+    await syncSheetById(spreadsheetId, { allowInteractiveFallback: true });
   };
 
   const handleSignOut = () => {
@@ -368,6 +494,12 @@ export default function App() {
     }));
   };
 
+  const handleSelectDate = useCallback((dateIso: string | null) => {
+    setSelectedDate(dateIso);
+    setSelectedInjuryId(null);
+    setEditingInjuryId(null);
+  }, []);
+
   const handleSelectInjuryById = (id: string) => {
     const found = injuries.find((i) => i.id === id);
     if (found) handleSelectInjury(found);
@@ -377,14 +509,18 @@ export default function App() {
     setCameraPreset((prev) => ({ preset, seq: prev.seq + 1 }));
   };
 
+  const visibleInjuries = selectedDate
+    ? getActiveAndHealingForDate(injuries, checkIns, selectedDate)
+    : injuries;
+
   const selectedInjury = injuries.find((i) => i.id === selectedInjuryId) ?? null;
   const editingInjury = injuries.find((i) => i.id === editingInjuryId) ?? null;
   const selectedCheckIns = selectedInjury
     ? checkIns.filter((c) => c.injuryId === selectedInjury.id)
     : [];
 
-  const activeCount = injuries.filter((i) => i.status === 'Active').length;
-  const healingCount = injuries.filter((i) => i.status === 'Healing').length;
+  const activeCount = visibleInjuries.filter((i) => i.status === 'Active').length;
+  const healingCount = visibleInjuries.filter((i) => i.status === 'Healing').length;
 
   const mobileDrawerHeightClass =
     drawerHeight === 'expanded'
@@ -404,7 +540,8 @@ export default function App() {
       {/* Main 3D Warm Studio Clay Viewport */}
       <main className="relative h-full w-full flex-1 md:order-2">
         <Viewport3D
-          injuries={injuries}
+          bodySex={bodySex}
+          injuries={visibleInjuries}
           selectedInjuryId={selectedInjuryId}
           pinMode={pinMode}
           pendingPin={pendingPin}
@@ -418,23 +555,32 @@ export default function App() {
           onHoverStructure={setHoverStructure}
         />
 
-        {/* Top-Left: Pin Placement Mode Toggle + Live Hover Readout */}
+        {/* Top-Left: Pin Placement Mode Toggle + Calendar Day-View Picker */}
         <div className="absolute left-3 top-3 z-20 flex flex-col items-start gap-2 sm:left-4 sm:top-4">
-          <button
-            type="button"
-            onClick={handleTogglePinMode}
-            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold shadow-sm backdrop-blur-md transition sm:gap-2 sm:px-3.5 sm:py-2 ${
-              pinMode
-                ? 'border-blue-600 bg-blue-600 text-white hover:bg-blue-700'
-                : 'border-stone-200/90 bg-white/90 text-stone-900 hover:bg-white'
-            }`}
-          >
-            <Crosshair className="h-3.5 w-3.5 shrink-0" />
-            <span className="sm:hidden">{pinMode ? 'Tap Body' : 'Pin'}</span>
-            <span className="hidden sm:inline">
-              {pinMode ? 'Pin Mode Active — Tap Body' : 'Place Injury Pin'}
-            </span>
-          </button>
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              onClick={handleTogglePinMode}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-semibold shadow-sm backdrop-blur-md transition sm:gap-2 sm:px-3.5 sm:py-2 ${
+                pinMode
+                  ? 'border-blue-600 bg-blue-600 text-white hover:bg-blue-700'
+                  : 'border-stone-200/90 bg-white/90 text-stone-900 hover:bg-white'
+              }`}
+            >
+              <Crosshair className="h-3.5 w-3.5 shrink-0" />
+              <span className="sm:hidden">{pinMode ? 'Tap Body' : 'Pin'}</span>
+              <span className="hidden sm:inline">
+                {pinMode ? 'Pin Mode Active — Tap Body' : 'Place Injury Pin'}
+              </span>
+            </button>
+
+            <CalendarDayPicker
+              selectedDate={selectedDate}
+              injuries={injuries}
+              checkIns={checkIns}
+              onSelectDate={handleSelectDate}
+            />
+          </div>
 
           {pinMode && hoverStructure && (
             <div className="pointer-events-none max-w-[260px] rounded-xl border border-blue-200 bg-white/95 px-3 py-1.5 text-xs shadow-sm backdrop-blur-md">
@@ -494,7 +640,27 @@ export default function App() {
 
           {layersPopoverOpen && (
             <div className="w-64 rounded-2xl border border-stone-200 bg-white/95 p-3.5 shadow-lg backdrop-blur-md">
-              <p className="mb-2.5 text-[11px] font-semibold uppercase tracking-wider text-stone-500">
+              <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-stone-500">
+                Body Model
+              </p>
+              <div className="mb-3 grid grid-cols-2 rounded-xl border border-stone-200 bg-stone-100/80 p-0.5">
+                {(['male', 'female'] as BodySex[]).map((sex) => (
+                  <button
+                    key={sex}
+                    type="button"
+                    onClick={() => handleChangeBodySex(sex)}
+                    className={`rounded-lg py-1.5 text-xs font-semibold capitalize transition ${
+                      bodySex === sex
+                        ? 'bg-white text-stone-900 shadow-xs'
+                        : 'text-stone-500 hover:text-stone-800'
+                    }`}
+                  >
+                    {sex}
+                  </button>
+                ))}
+              </div>
+
+              <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-stone-500">
                 Anatomy Layers
               </p>
 
@@ -589,7 +755,9 @@ export default function App() {
                 Kinetic3D Injury Tracker
               </h1>
               <p className="text-[11px] text-stone-500">
-                {activeCount} Active · {healingCount} Healing · {injuries.length} Total
+                {selectedDate
+                  ? `${formatDisplayDate(selectedDate, false)} · ${activeCount} Active · ${healingCount} Healing`
+                  : `${activeCount} Active · ${healingCount} Healing · ${injuries.length} Total`}
               </p>
             </div>
             <button
@@ -604,6 +772,25 @@ export default function App() {
               <MapPin className="h-3.5 w-3.5" />
               {pinMode ? 'Cancel Pin' : 'New Pin'}
             </button>
+          </div>
+          <div className="mt-2.5 flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-stone-500">Body Model</span>
+            <div className="grid w-36 grid-cols-2 rounded-lg border border-stone-200 bg-stone-100/80 p-0.5">
+              {(['male', 'female'] as BodySex[]).map((sex) => (
+                <button
+                  key={sex}
+                  type="button"
+                  onClick={() => handleChangeBodySex(sex)}
+                  className={`rounded-md py-1 text-[11px] font-semibold capitalize transition ${
+                    bodySex === sex
+                      ? 'bg-white text-stone-900 shadow-2xs'
+                      : 'text-stone-500 hover:text-stone-800'
+                  }`}
+                >
+                  {sex}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 
@@ -742,12 +929,33 @@ export default function App() {
           </div>
         )}
 
+        {/* Calendar Day-View Active Filter Banner */}
+        {selectedDate && (
+          <div className="flex items-center justify-between gap-2 border-b border-stone-200 bg-stone-900 px-4 py-2 text-xs text-white">
+            <span className="inline-flex min-w-0 items-center gap-1.5 truncate font-medium">
+              <CalendarIcon className="h-3.5 w-3.5 shrink-0 text-stone-300" />
+              <span className="truncate">
+                {formatDisplayDate(selectedDate)} · Active &amp; Healing only
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => handleSelectDate(null)}
+              className="inline-flex shrink-0 items-center gap-1 rounded-md bg-white/15 px-2 py-0.5 text-[11px] font-semibold text-white transition hover:bg-white/25"
+            >
+              Show All
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
+
         {/* Dynamic Panel Content: Create Form | Edit Form | Detail + CheckIns | Filterable List */}
         <div className="min-h-0 flex-1 overflow-hidden">
           {pendingPin ? (
             <InjuryForm
               mode="create"
               pendingPin={pendingPin}
+              defaultDate={selectedDate ?? undefined}
               saving={saving}
               onSubmit={handleCreateInjury}
               onCancel={() => {
@@ -776,7 +984,7 @@ export default function App() {
             />
           ) : (
             <InjuryListPanel
-              injuries={injuries}
+              injuries={visibleInjuries}
               checkIns={checkIns}
               selectedInjuryId={selectedInjuryId}
               onSelectInjury={handleSelectInjury}
@@ -788,12 +996,12 @@ export default function App() {
         {/* Discreet Attribution Footer (Desktop) */}
         <div className="hidden border-t border-stone-200/70 bg-stone-50/70 px-4 py-2 text-[10px] text-stone-400 md:block">
           <div className="flex items-center justify-between gap-2">
-            <span>3D: Z-Anatomy (CC BY-SA 4.0) / BodyParts3D</span>
+            <span>Z-Anatomy (CC BY-SA 4.0) · open-anatomy-3d (CC BY 4.0)</span>
             <a
               href={`${import.meta.env.BASE_URL}privacy.html`}
               target="_blank"
               rel="noreferrer"
-              className="font-medium text-stone-500 hover:text-stone-900 hover:underline"
+              className="shrink-0 font-medium text-stone-500 hover:text-stone-900 hover:underline"
             >
               Privacy
             </a>

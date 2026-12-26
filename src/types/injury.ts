@@ -1,6 +1,7 @@
 import { AnatomyLayer } from '../lib/anatomyNaming';
 
 export type InjuryStatus = 'Active' | 'Healing' | 'Resolved';
+export type BodySex = 'male' | 'female';
 
 export interface InjuryRecord {
   id: string;

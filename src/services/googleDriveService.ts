@@ -1,10 +1,17 @@
 import { AnatomyLayer } from '../lib/anatomyNaming';
 import { CheckInRecord, InjuryRecord, InjuryStatus } from '../types/injury';
+import {
+  clearGoogleSession,
+  loadGoogleSession,
+  saveGoogleSession,
+} from './localStorageService';
 
 export const SPREADSHEET_TITLE = 'Kinetic3D_Injury_Log';
 export const INJURIES_SHEET = 'Injuries';
 export const CHECKINS_SHEET = 'CheckIns';
 const DRIVE_FILE_SCOPE = 'https://www.googleapis.com/auth/drive.file';
+const TOKEN_SAFETY_BUFFER_MS = 60_000;
+const PROACTIVE_REFRESH_LEAD_MS = 5 * 60_000;
 
 const INJURIES_HEADERS = [
   'id',
@@ -39,7 +46,7 @@ interface GoogleTokenResponse {
 }
 
 interface GoogleTokenClient {
-  requestAccessToken: (overrideConfig?: { prompt?: string }) => void;
+  requestAccessToken: (overrideConfig?: { prompt?: string; hint?: string }) => void;
 }
 
 declare global {
@@ -50,6 +57,8 @@ declare global {
           initTokenClient: (config: {
             client_id: string;
             scope: string;
+            prompt?: string;
+            hint?: string;
             callback: (resp: GoogleTokenResponse) => void;
             error_callback?: (err: { type?: string; message?: string }) => void;
           }) => GoogleTokenClient;
@@ -60,14 +69,49 @@ declare global {
   }
 }
 
-let accessToken: string | null = null;
-let tokenExpiresAt = 0;
+// Hydrate persisted Google session immediately so reloads within 1h stay logged in seamlessly
+const initialSession = loadGoogleSession();
+let accessToken: string | null = initialSession?.accessToken ?? null;
+let tokenExpiresAt = initialSession?.expiresAt ?? 0;
+let userEmail: string | null = initialSession?.email ?? null;
+let persistedSpreadsheetId: string | null = initialSession?.spreadsheetId ?? null;
 let gisLoadPromise: Promise<void> | null = null;
+let silentRefreshPromise: Promise<boolean> | null = null;
+let refreshTimerId: number | null = null;
+let refreshCallbacks: {
+  onRefreshed?: () => void;
+  onRefreshFailed?: () => void;
+} = {};
+
 let sheetMetaCache: {
   spreadsheetId: string;
   injuriesSheetId: number;
   checkInsSheetId: number;
 } | null = null;
+
+function persistSession(partial?: {
+  accessToken?: string | null;
+  expiresAt?: number;
+  email?: string | null;
+  spreadsheetId?: string | null;
+}): void {
+  if (partial?.accessToken !== undefined) accessToken = partial.accessToken;
+  if (partial?.expiresAt !== undefined) tokenExpiresAt = partial.expiresAt;
+  if (partial?.email !== undefined) userEmail = partial.email;
+  if (partial?.spreadsheetId !== undefined) persistedSpreadsheetId = partial.spreadsheetId;
+
+  saveGoogleSession({
+    connected: true,
+    accessToken,
+    expiresAt: tokenExpiresAt,
+    email: userEmail,
+    spreadsheetId: persistedSpreadsheetId,
+  });
+}
+
+export function getStoredUserEmail(): string | null {
+  return userEmail;
+}
 
 export function getConfiguredGoogleClientId(): string {
   return (import.meta.env.VITE_GOOGLE_CLIENT_ID ?? '').trim();
@@ -78,10 +122,46 @@ export function isGoogleAuthConfigured(): boolean {
 }
 
 export function hasValidAccessToken(): boolean {
-  return Boolean(accessToken && Date.now() < tokenExpiresAt - 60_000);
+  return Boolean(accessToken && Date.now() < tokenExpiresAt - TOKEN_SAFETY_BUFFER_MS);
+}
+
+export function isTokenExpiringSoon(withinMs = PROACTIVE_REFRESH_LEAD_MS): boolean {
+  return !accessToken || Date.now() >= tokenExpiresAt - withinMs;
+}
+
+export function stopProactiveRefreshTimer(): void {
+  if (refreshTimerId !== null) {
+    window.clearTimeout(refreshTimerId);
+    refreshTimerId = null;
+  }
+}
+
+export function startProactiveRefreshTimer(
+  onRefreshed?: () => void,
+  onRefreshFailed?: () => void
+): void {
+  if (onRefreshed || onRefreshFailed) {
+    refreshCallbacks = { onRefreshed, onRefreshFailed };
+  }
+  stopProactiveRefreshTimer();
+
+  if (!accessToken || tokenExpiresAt <= 0) return;
+
+  const delayMs = Math.max(15_000, tokenExpiresAt - Date.now() - PROACTIVE_REFRESH_LEAD_MS);
+  refreshTimerId = window.setTimeout(async () => {
+    refreshTimerId = null;
+    const ok = await trySilentGoogleRefresh();
+    if (ok) {
+      refreshCallbacks.onRefreshed?.();
+    } else {
+      refreshCallbacks.onRefreshFailed?.();
+    }
+  }, delayMs);
 }
 
 export function clearAccessToken(): void {
+  stopProactiveRefreshTimer();
+  refreshCallbacks = {};
   if (accessToken && window.google?.accounts?.oauth2?.revoke) {
     try {
       window.google.accounts.oauth2.revoke(accessToken);
@@ -91,7 +171,10 @@ export function clearAccessToken(): void {
   }
   accessToken = null;
   tokenExpiresAt = 0;
+  userEmail = null;
+  persistedSpreadsheetId = null;
   sheetMetaCache = null;
+  clearGoogleSession();
 }
 
 function loadGisScript(): Promise<void> {
@@ -106,9 +189,11 @@ function loadGisScript(): Promise<void> {
     );
     if (existing) {
       existing.addEventListener('load', () => resolve(), { once: true });
-      existing.addEventListener('error', () => reject(new Error('Failed to load Google Identity Services')), {
-        once: true,
-      });
+      existing.addEventListener(
+        'error',
+        () => reject(new Error('Failed to load Google Identity Services')),
+        { once: true }
+      );
       return;
     }
 
@@ -128,9 +213,83 @@ function loadGisScript(): Promise<void> {
 }
 
 /**
+ * Silently refreshes the Google OAuth access token using `prompt: 'none'` and the
+ * stored account email hint. Returns `true` if a fresh token was obtained, or `false`
+ * cleanly if browser privacy rules (e.g. Safari ITP) or session expiry require user click.
+ */
+export function trySilentGoogleRefresh(): Promise<boolean> {
+  if (!isGoogleAuthConfigured()) return Promise.resolve(false);
+  if (silentRefreshPromise) return silentRefreshPromise;
+
+  silentRefreshPromise = (async () => {
+    try {
+      await loadGisScript();
+      const oauth2 = window.google?.accounts?.oauth2;
+      const clientId = getConfiguredGoogleClientId();
+      if (!oauth2 || !clientId) return false;
+
+      const ok = await new Promise<boolean>((resolve) => {
+        let settled = false;
+        const finish = (result: boolean) => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          resolve(result);
+        };
+
+        const timer = window.setTimeout(() => finish(false), 6000);
+
+        try {
+          const client = oauth2.initTokenClient({
+            client_id: clientId,
+            scope: DRIVE_FILE_SCOPE,
+            prompt: 'none',
+            hint: userEmail ?? undefined,
+            callback: (resp) => {
+              if (resp.error || !resp.access_token) {
+                finish(false);
+                return;
+              }
+              const expiresInSec = resp.expires_in ?? 3500;
+              persistSession({
+                accessToken: resp.access_token,
+                expiresAt: Date.now() + expiresInSec * 1000,
+              });
+              startProactiveRefreshTimer();
+              finish(true);
+            },
+            error_callback: () => {
+              finish(false);
+            },
+          });
+
+          client.requestAccessToken({
+            prompt: 'none',
+            hint: userEmail ?? undefined,
+          });
+        } catch {
+          finish(false);
+        }
+      });
+
+      return ok;
+    } catch {
+      return false;
+    } finally {
+      silentRefreshPromise = null;
+    }
+  })();
+
+  return silentRefreshPromise;
+}
+
+/**
  * Triggers Google Identity Services OAuth 2.0 popup requesting ONLY drive.file scope.
  */
-export async function requestGoogleAccessToken(prompt: '' | 'consent' | 'select_account' = ''): Promise<string> {
+export async function requestGoogleAccessToken(
+  prompt: '' | 'consent' | 'select_account' = '',
+  hint?: string
+): Promise<string> {
   const clientId = getConfiguredGoogleClientId();
   if (!clientId) {
     throw new Error('VITE_GOOGLE_CLIENT_ID is not configured in .env.local.');
@@ -143,6 +302,8 @@ export async function requestGoogleAccessToken(prompt: '' | 'consent' | 'select_
     throw new Error('Google Identity Services failed to initialize.');
   }
 
+  const effectiveHint = hint ?? (prompt === 'select_account' ? undefined : userEmail ?? undefined);
+
   return new Promise<string>((resolve, reject) => {
     const client = oauth2.initTokenClient({
       client_id: clientId,
@@ -152,9 +313,12 @@ export async function requestGoogleAccessToken(prompt: '' | 'consent' | 'select_
           reject(new Error(resp.error_description || resp.error || 'Google sign-in was cancelled.'));
           return;
         }
-        accessToken = resp.access_token;
         const expiresInSec = resp.expires_in ?? 3500;
-        tokenExpiresAt = Date.now() + expiresInSec * 1000;
+        persistSession({
+          accessToken: resp.access_token,
+          expiresAt: Date.now() + expiresInSec * 1000,
+        });
+        startProactiveRefreshTimer();
         resolve(resp.access_token);
       },
       error_callback: (err) => {
@@ -162,12 +326,46 @@ export async function requestGoogleAccessToken(prompt: '' | 'consent' | 'select_
       },
     });
 
-    client.requestAccessToken({ prompt });
+    client.requestAccessToken({ prompt, hint: effectiveHint });
   });
 }
 
-async function googleFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
+/**
+ * Fetches the signed-in user's email address using only the existing `drive.file`
+ * scope (`drive/v3/about?fields=user`), storing it strictly as a local GIS refresh hint.
+ */
+export async function fetchAndPersistUserEmail(): Promise<string | null> {
+  try {
+    const info = await googleFetch<{
+      user?: { emailAddress?: string; displayName?: string };
+    }>('https://www.googleapis.com/drive/v3/about?fields=user(emailAddress,displayName)');
+    const email = info.user?.emailAddress?.trim() || null;
+    if (email) {
+      persistSession({ email });
+    }
+    return email;
+  } catch {
+    return userEmail;
+  }
+}
+
+async function googleFetch<T>(
+  url: string,
+  init: RequestInit = {},
+  options: { allowInteractiveFallback?: boolean; _retried401?: boolean } = {}
+): Promise<T> {
   if (!hasValidAccessToken() || !accessToken) {
+    const refreshed = await trySilentGoogleRefresh();
+    if (!refreshed) {
+      if (options.allowInteractiveFallback) {
+        await requestGoogleAccessToken('', userEmail ?? undefined);
+      } else {
+        throw new AuthExpiredError();
+      }
+    }
+  }
+
+  if (!accessToken) {
     throw new AuthExpiredError();
   }
 
@@ -179,8 +377,13 @@ async function googleFetch<T>(url: string, init: RequestInit = {}): Promise<T> {
 
   const res = await fetch(url, { ...init, headers });
   if (res.status === 401) {
-    accessToken = null;
-    tokenExpiresAt = 0;
+    persistSession({ accessToken: null, expiresAt: 0 });
+    if (!options._retried401) {
+      const refreshed = await trySilentGoogleRefresh();
+      if (refreshed) {
+        return googleFetch<T>(url, init, { ...options, _retried401: true });
+      }
+    }
     throw new AuthExpiredError();
   }
   if (!res.ok) {
@@ -208,6 +411,7 @@ export async function findOrCreateSpreadsheet(): Promise<{
   const existing = listResp.files?.[0];
   if (existing?.id) {
     await ensureTabsAndHeaders(existing.id);
+    persistSession({ spreadsheetId: existing.id });
     return { spreadsheetId: existing.id, created: false };
   }
 
@@ -249,6 +453,7 @@ export async function findOrCreateSpreadsheet(): Promise<{
     }
   );
 
+  persistSession({ spreadsheetId: created.spreadsheetId });
   return { spreadsheetId: created.spreadsheetId, created: true };
 }
 
@@ -299,10 +504,18 @@ async function ensureTabsAndHeaders(spreadsheetId: string): Promise<{
     }
 
     const headerUpdates: Array<{ range: string; values: string[][] }> = [];
-    if (requests.some((r) => (r.addSheet as { properties: { title: string } })?.properties.title === INJURIES_SHEET)) {
+    if (
+      requests.some(
+        (r) => (r.addSheet as { properties: { title: string } })?.properties.title === INJURIES_SHEET
+      )
+    ) {
       headerUpdates.push({ range: `${INJURIES_SHEET}!A1:M1`, values: [INJURIES_HEADERS] });
     }
-    if (requests.some((r) => (r.addSheet as { properties: { title: string } })?.properties.title === CHECKINS_SHEET)) {
+    if (
+      requests.some(
+        (r) => (r.addSheet as { properties: { title: string } })?.properties.title === CHECKINS_SHEET
+      )
+    ) {
       headerUpdates.push({ range: `${CHECKINS_SHEET}!A1:F1`, values: [CHECKINS_HEADERS] });
     }
     if (headerUpdates.length > 0) {
@@ -394,7 +607,10 @@ function rowToCheckIn(row: string[]): CheckInRecord | null {
   };
 }
 
-export async function fetchAllSheetData(spreadsheetId: string): Promise<{
+export async function fetchAllSheetData(
+  spreadsheetId: string,
+  options: { allowInteractiveFallback?: boolean } = {}
+): Promise<{
   injuries: InjuryRecord[];
   checkIns: CheckInRecord[];
 }> {
@@ -403,7 +619,9 @@ export async function fetchAllSheetData(spreadsheetId: string): Promise<{
   const resp = await googleFetch<{
     valueRanges?: Array<{ values?: string[][] }>;
   }>(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?ranges=${r1}&ranges=${r2}`
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?ranges=${r1}&ranges=${r2}`,
+    {},
+    options
   );
 
   const injuryRows = resp.valueRanges?.[0]?.values ?? [];
@@ -426,7 +644,8 @@ export async function appendInjuryRow(spreadsheetId: string, injury: InjuryRecor
     {
       method: 'POST',
       body: JSON.stringify({ values: [injuryToRow(injury)] }),
-    }
+    },
+    { allowInteractiveFallback: true }
   );
 }
 
@@ -442,7 +661,8 @@ export async function appendGuestImportBatch(
       {
         method: 'POST',
         body: JSON.stringify({ values: injuries.map(injuryToRow) }),
-      }
+      },
+      { allowInteractiveFallback: true }
     );
   }
   if (checkIns.length > 0) {
@@ -452,7 +672,8 @@ export async function appendGuestImportBatch(
       {
         method: 'POST',
         body: JSON.stringify({ values: checkIns.map(checkInToRow) }),
-      }
+      },
+      { allowInteractiveFallback: true }
     );
   }
 }
@@ -460,12 +681,13 @@ export async function appendGuestImportBatch(
 export async function updateInjuryRow(spreadsheetId: string, injury: InjuryRecord): Promise<void> {
   const idColRange = encodeURIComponent(`${INJURIES_SHEET}!A:A`);
   const resp = await googleFetch<{ values?: string[][] }>(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${idColRange}`
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${idColRange}`,
+    {},
+    { allowInteractiveFallback: true }
   );
   const rows = resp.values ?? [];
   const rowIndex = rows.findIndex((r) => (r[0] ?? '').trim() === injury.id);
   if (rowIndex < 1) {
-    // Fallback: append if not present
     await appendInjuryRow(spreadsheetId, injury);
     return;
   }
@@ -477,7 +699,8 @@ export async function updateInjuryRow(spreadsheetId: string, injury: InjuryRecor
     {
       method: 'PUT',
       body: JSON.stringify({ values: [injuryToRow(injury)] }),
-    }
+    },
+    { allowInteractiveFallback: true }
   );
 }
 
@@ -489,7 +712,9 @@ export async function deleteInjuryAndCheckIns(
   const r1 = encodeURIComponent(`${INJURIES_SHEET}!A:A`);
   const r2 = encodeURIComponent(`${CHECKINS_SHEET}!B:B`);
   const resp = await googleFetch<{ valueRanges?: Array<{ values?: string[][] }> }>(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?ranges=${r1}&ranges=${r2}`
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values:batchGet?ranges=${r1}&ranges=${r2}`,
+    {},
+    { allowInteractiveFallback: true }
   );
 
   const injuryIds = resp.valueRanges?.[0]?.values ?? [];
@@ -535,7 +760,8 @@ export async function deleteInjuryAndCheckIns(
       {
         method: 'POST',
         body: JSON.stringify({ requests }),
-      }
+      },
+      { allowInteractiveFallback: true }
     );
   }
 }
@@ -550,7 +776,8 @@ export async function appendCheckInRow(
     {
       method: 'POST',
       body: JSON.stringify({ values: [checkInToRow(checkIn)] }),
-    }
+    },
+    { allowInteractiveFallback: true }
   );
 }
 
@@ -561,7 +788,9 @@ export async function deleteCheckInRow(
   const { checkInsSheetId } = await ensureTabsAndHeaders(spreadsheetId);
   const colRange = encodeURIComponent(`${CHECKINS_SHEET}!A:A`);
   const resp = await googleFetch<{ values?: string[][] }>(
-    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${colRange}`
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${colRange}`,
+    {},
+    { allowInteractiveFallback: true }
   );
   const rows = resp.values ?? [];
   const idx = rows.findIndex((r, i) => i >= 1 && (r[0] ?? '').trim() === checkInId);
@@ -585,7 +814,8 @@ export async function deleteCheckInRow(
           },
         ],
       }),
-    }
+    },
+    { allowInteractiveFallback: true }
   );
 }
 

@@ -2,6 +2,7 @@ import { CheckInRecord, InjuryRecord } from '../types/injury';
 
 const GUEST_STORAGE_KEY = 'kinetic3d_guest_data_v1';
 const SHEET_CACHE_KEY = 'kinetic3d_sheet_cache_v1';
+const GOOGLE_SESSION_KEY = 'kinetic3d_google_session_v1';
 
 export interface StoredInjuryData {
   injuries: InjuryRecord[];
@@ -11,6 +12,14 @@ export interface StoredInjuryData {
 export interface SheetCacheData extends StoredInjuryData {
   spreadsheetId: string;
   syncedAt: string;
+}
+
+export interface StoredGoogleSession {
+  connected: boolean;
+  accessToken: string | null;
+  expiresAt: number;
+  email: string | null;
+  spreadsheetId: string | null;
 }
 
 export function loadGuestData(): StoredInjuryData {
@@ -71,6 +80,40 @@ export function saveSheetCache(cache: SheetCacheData): void {
 export function clearSheetCache(): void {
   try {
     localStorage.removeItem(SHEET_CACHE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function loadGoogleSession(): StoredGoogleSession | null {
+  try {
+    const raw = localStorage.getItem(GOOGLE_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredGoogleSession>;
+    if (!parsed.connected) return null;
+    return {
+      connected: true,
+      accessToken: typeof parsed.accessToken === 'string' ? parsed.accessToken : null,
+      expiresAt: typeof parsed.expiresAt === 'number' ? parsed.expiresAt : 0,
+      email: typeof parsed.email === 'string' ? parsed.email : null,
+      spreadsheetId: typeof parsed.spreadsheetId === 'string' ? parsed.spreadsheetId : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveGoogleSession(session: StoredGoogleSession): void {
+  try {
+    localStorage.setItem(GOOGLE_SESSION_KEY, JSON.stringify(session));
+  } catch (err) {
+    console.warn('Failed to save Google session to localStorage:', err);
+  }
+}
+
+export function clearGoogleSession(): void {
+  try {
+    localStorage.removeItem(GOOGLE_SESSION_KEY);
   } catch {
     // ignore
   }

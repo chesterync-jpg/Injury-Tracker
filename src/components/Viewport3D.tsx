@@ -3,15 +3,18 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import {
   AnatomyHitInfo,
   AnatomyLayer,
   formatAnatomyName,
+  formatOpenAnatomyLabel,
   isEnvelopeTissue,
 } from '../lib/anatomyNaming';
 import { getStylePreset } from '../lib/styles';
 import {
+  BodySex,
   getPinVisualStyle,
   InjuryRecord,
   PendingPinPlacement,
@@ -19,7 +22,14 @@ import {
 
 export type CameraPreset = 'front' | 'back' | 'left' | 'right' | 'upper' | 'reset';
 
+interface CatalogEntry {
+  key: string;
+  label: string;
+  system: string;
+}
+
 interface Viewport3DProps {
+  bodySex: BodySex;
   injuries: InjuryRecord[];
   selectedInjuryId: string | null;
   pinMode: boolean;
@@ -36,15 +46,136 @@ interface Viewport3DProps {
 
 const DRAG_THRESHOLD_PX = 30;
 const WARM_CLAY = getStylePreset('clay');
+const UP_AXIS = new THREE.Vector3(0, 1, 0);
 
 /**
- * Climbs the full 3D object parent hierarchy to resolve the authoritative Z-Anatomy
- * structure name (`userData.za_name`, which includes `.l` / `.r` side markers) and
- * its anatomy layer (`Muscle`, `Bone`, or `Joint`).
+ * Computes an outward-and-slightly-upward direction vector so `📍` pushpins
+ * angle naturally out from the body surface like pins on a globe/mannequin.
  */
-function resolveMeshMetadata(obj: THREE.Object3D): { rawName: string; layer: AnatomyLayer } | null {
+function computePushpinDirection(x: number, y: number, z: number): THREE.Vector3 {
+  void y;
+  const horizLenSq = x * x + z * z;
+  if (horizLenSq < 0.0004) {
+    return new THREE.Vector3(0, 0.32, 1).normalize();
+  }
+  const dir = new THREE.Vector3(x, 0, z).normalize();
+  dir.y = 0.32;
+  return dir.normalize();
+}
+
+/**
+ * Builds a sleek miniature `📍` pushpin with its needle tip anchored at local (0, 0, 0).
+ */
+function createPushpinGroup(options: {
+  color: string;
+  opacity: number;
+  headRadius: number;
+  selected: boolean;
+  injuryId?: string;
+  emissive?: string;
+  emissiveIntensity?: number;
+}): THREE.Group {
+  const { color, opacity, headRadius, selected, injuryId, emissive, emissiveIntensity } = options;
+  const group = new THREE.Group();
+  const isTransparent = opacity < 0.99;
+
+  if (injuryId) {
+    group.userData.injuryId = injuryId;
+  }
+
+  // Tiny entry dot right on the surface contact point
+  const entryDot = new THREE.Mesh(
+    new THREE.SphereGeometry(0.002, 10, 10),
+    new THREE.MeshBasicMaterial({
+      color: 0x334155,
+      transparent: true,
+      opacity: Math.max(0.15, 0.6 * opacity),
+    })
+  );
+  entryDot.position.y = 0.0008;
+  if (injuryId) entryDot.userData.injuryId = injuryId;
+  group.add(entryDot);
+
+  // Sleek metallic pin shaft
+  const shaft = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.001, 0.00035, 0.021, 10),
+    new THREE.MeshStandardMaterial({
+      color: 0x94a3b8,
+      metalness: 0.78,
+      roughness: 0.24,
+      transparent: isTransparent,
+      opacity,
+    })
+  );
+  shaft.position.y = 0.0105;
+  if (injuryId) shaft.userData.injuryId = injuryId;
+  group.add(shaft);
+
+  // Glossy round `📍` pushpin head
+  const head = new THREE.Mesh(
+    new THREE.SphereGeometry(headRadius, 22, 22),
+    new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color(color),
+      emissive: emissive ? new THREE.Color(emissive) : new THREE.Color(0x000000),
+      emissiveIntensity: emissive ? emissiveIntensity ?? 0.28 : 0,
+      roughness: 0.18,
+      metalness: 0.05,
+      clearcoat: 0.75,
+      clearcoatRoughness: 0.12,
+      transparent: isTransparent,
+      opacity,
+    })
+  );
+  head.position.y = 0.023;
+  if (injuryId) head.userData.injuryId = injuryId;
+  group.add(head);
+
+  // Crisp selection ring only when selected
+  if (selected) {
+    const halo = new THREE.Mesh(
+      new THREE.RingGeometry(headRadius * 1.28, headRadius * 1.62, 28),
+      new THREE.MeshBasicMaterial({
+        color: 0x1c1917,
+        transparent: true,
+        opacity: 0.9,
+        side: THREE.DoubleSide,
+      })
+    );
+    halo.name = 'pinHalo';
+    halo.position.y = 0.023;
+    if (injuryId) halo.userData.injuryId = injuryId;
+    group.add(halo);
+  }
+
+  // Generous invisible touch hitbox so small `📍` pins stay effortless to tap on mobile
+  if (injuryId) {
+    const hitbox = new THREE.Mesh(
+      new THREE.SphereGeometry(0.022, 10, 10),
+      new THREE.MeshBasicMaterial({
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+      })
+    );
+    hitbox.position.y = 0.016;
+    hitbox.userData.injuryId = injuryId;
+    group.add(hitbox);
+  }
+
+  return group;
+}
+
+/**
+ * Climbs the full 3D object parent hierarchy to resolve structure name
+ * (Z-Anatomy `userData.za_name`, Open-Anatomy `userData.openAnatomyLabel`, or node name)
+ * and its anatomy layer (`Muscle`, `Bone`, or `Joint`).
+ */
+function resolveMeshMetadata(
+  obj: THREE.Object3D
+): { rawName: string; openAnatomyLabel?: string; layer: AnatomyLayer } | null {
   let curr: THREE.Object3D | null = obj;
   let zaNameFound = '';
+  let openLabelFound = '';
   let fallbackName = '';
   let foundLayer: AnatomyLayer | null = null;
 
@@ -52,23 +183,46 @@ function resolveMeshMetadata(obj: THREE.Object3D): { rawName: string; layer: Ana
     if (!foundLayer && curr.userData?.anatomyLayer) {
       foundLayer = curr.userData.anatomyLayer as AnatomyLayer;
     }
+    if (
+      !openLabelFound &&
+      typeof curr.userData?.openAnatomyLabel === 'string' &&
+      curr.userData.openAnatomyLabel.trim()
+    ) {
+      openLabelFound = curr.userData.openAnatomyLabel.trim();
+    }
     if (!zaNameFound && typeof curr.userData?.za_name === 'string' && curr.userData.za_name.trim()) {
       zaNameFound = curr.userData.za_name.trim();
     }
     if (
       !fallbackName &&
       curr.name &&
-      !/^(scene|root|mesh|node|primitive|group|modelgroup|rawanatomy)/i.test(curr.name)
+      !/^(scene|root|mesh|node|primitive|group|modelgroup|rawanatomy|maleroot|femaleroot|muscles|skeleton|joints|skin)/i.test(
+        curr.name
+      )
     ) {
       fallbackName = curr.name.trim();
     }
-    if (zaNameFound && foundLayer) break;
+    if ((zaNameFound || openLabelFound) && foundLayer) break;
     curr = curr.parent;
   }
 
   const rawName = zaNameFound || fallbackName;
   if (!rawName || !foundLayer) return null;
-  return { rawName, layer: foundLayer };
+  return { rawName, openAnatomyLabel: openLabelFound || undefined, layer: foundLayer };
+}
+
+function resolveCatalogEntry(
+  obj: THREE.Object3D,
+  catalogMap: Map<string, CatalogEntry>
+): CatalogEntry | null {
+  let curr: THREE.Object3D | null = obj;
+  while (curr) {
+    if (curr.name && catalogMap.has(curr.name)) {
+      return catalogMap.get(curr.name) ?? null;
+    }
+    curr = curr.parent;
+  }
+  return null;
 }
 
 function resolvePinId(obj: THREE.Object3D): string | null {
@@ -83,6 +237,7 @@ function resolvePinId(obj: THREE.Object3D): string | null {
 }
 
 export function Viewport3D({
+  bodySex,
   injuries,
   selectedInjuryId,
   pinMode,
@@ -110,17 +265,33 @@ export function Viewport3D({
     camera: THREE.PerspectiveCamera;
     controls: OrbitControls;
     renderer: THREE.WebGLRenderer;
+    gltfLoader: GLTFLoader;
     modelGroup: THREE.Group;
-    muscleGroup: THREE.Group;
-    boneGroup: THREE.Group;
-    jointGroup: THREE.Group;
+    maleRoot: THREE.Group;
+    femaleRoot: THREE.Group;
+    maleMuscleGroup: THREE.Group;
+    maleBoneGroup: THREE.Group;
+    maleJointGroup: THREE.Group;
+    femaleMuscleGroup: THREE.Group;
+    femaleBoneGroup: THREE.Group;
+    femaleJointGroup: THREE.Group;
+    femaleSkinGroup: THREE.Group;
     pinsGroup: THREE.Group;
     muscleMaterial: THREE.MeshPhysicalMaterial;
-    hoverDot: THREE.Mesh;
-    pendingDot: THREE.Mesh;
-    muscleMeshes: Array<{ mesh: THREE.Mesh; isEnvelope: boolean }>;
-    boneMeshes: THREE.Mesh[];
-    jointMeshes: THREE.Mesh[];
+    boneMaterial: THREE.MeshStandardMaterial;
+    jointMaterial: THREE.MeshStandardMaterial;
+    skinContourMaterial: THREE.MeshPhysicalMaterial;
+    hoverPin: THREE.Group;
+    pendingPinGroup: THREE.Group;
+    maleMuscleMeshes: Array<{ mesh: THREE.Mesh; isEnvelope: boolean }>;
+    maleBoneMeshes: THREE.Mesh[];
+    maleJointMeshes: THREE.Mesh[];
+    femaleMuscleMeshes: THREE.Mesh[];
+    femaleBoneMeshes: THREE.Mesh[];
+    femaleJointMeshes: THREE.Mesh[];
+    femaleSkinMeshes: THREE.Mesh[];
+    femaleLoaded: boolean;
+    femaleLoading: boolean;
     cameraAnim: {
       active: boolean;
       startPos: THREE.Vector3;
@@ -132,6 +303,7 @@ export function Viewport3D({
   } | null>(null);
 
   const propsRef = useRef({
+    bodySex,
     injuries,
     pinMode,
     muscleOpacity,
@@ -142,6 +314,7 @@ export function Viewport3D({
     onHoverStructure,
   });
   propsRef.current = {
+    bodySex,
     injuries,
     pinMode,
     muscleOpacity,
@@ -263,21 +436,45 @@ export function Viewport3D({
     modelGroup.name = 'modelGroup';
     scene.add(modelGroup);
 
-    const rawAnatomy = new THREE.Group();
-    rawAnatomy.name = 'rawAnatomy';
-    modelGroup.add(rawAnatomy);
+    // Male root (Z-Anatomy)
+    const maleRoot = new THREE.Group();
+    maleRoot.name = 'maleRoot';
+    maleRoot.visible = propsRef.current.bodySex === 'male';
+    modelGroup.add(maleRoot);
 
-    const muscleGroup = new THREE.Group();
-    muscleGroup.userData.anatomyLayer = 'Muscle';
-    rawAnatomy.add(muscleGroup);
+    const maleMuscleGroup = new THREE.Group();
+    maleMuscleGroup.userData.anatomyLayer = 'Muscle';
+    maleRoot.add(maleMuscleGroup);
 
-    const boneGroup = new THREE.Group();
-    boneGroup.userData.anatomyLayer = 'Bone';
-    rawAnatomy.add(boneGroup);
+    const maleBoneGroup = new THREE.Group();
+    maleBoneGroup.userData.anatomyLayer = 'Bone';
+    maleRoot.add(maleBoneGroup);
 
-    const jointGroup = new THREE.Group();
-    jointGroup.userData.anatomyLayer = 'Joint';
-    rawAnatomy.add(jointGroup);
+    const maleJointGroup = new THREE.Group();
+    maleJointGroup.userData.anatomyLayer = 'Joint';
+    maleRoot.add(maleJointGroup);
+
+    // Female root (open-anatomy-3d, lazy-loaded on first toggle)
+    const femaleRoot = new THREE.Group();
+    femaleRoot.name = 'femaleRoot';
+    femaleRoot.visible = propsRef.current.bodySex === 'female';
+    modelGroup.add(femaleRoot);
+
+    const femaleMuscleGroup = new THREE.Group();
+    femaleMuscleGroup.userData.anatomyLayer = 'Muscle';
+    femaleRoot.add(femaleMuscleGroup);
+
+    const femaleBoneGroup = new THREE.Group();
+    femaleBoneGroup.userData.anatomyLayer = 'Bone';
+    femaleRoot.add(femaleBoneGroup);
+
+    const femaleJointGroup = new THREE.Group();
+    femaleJointGroup.userData.anatomyLayer = 'Joint';
+    femaleRoot.add(femaleJointGroup);
+
+    const femaleSkinGroup = new THREE.Group();
+    femaleSkinGroup.name = 'femaleSkinGroup';
+    femaleRoot.add(femaleSkinGroup);
 
     const pinsGroup = new THREE.Group();
     pinsGroup.name = 'pinsGroup';
@@ -308,47 +505,47 @@ export function Viewport3D({
       metalness: WARM_CLAY.materials.joint.metalness,
     });
 
-    // Blue translucent preview dot for Pin Placement Mode hover
-    const hoverDot = new THREE.Mesh(
-      new THREE.SphereGeometry(0.014, 20, 20),
-      new THREE.MeshStandardMaterial({
-        color: 0x2563eb,
-        emissive: 0x1d4ed8,
-        emissiveIntensity: 0.35,
-        transparent: true,
-        opacity: 0.72,
-        roughness: 0.3,
-      })
-    );
-    hoverDot.visible = false;
-    modelGroup.add(hoverDot);
+    const skinContourMaterial = new THREE.MeshPhysicalMaterial({
+      color: new THREE.Color('#e8d8cd'),
+      transparent: true,
+      opacity: 0.14,
+      depthWrite: false,
+      roughness: 0.85,
+      metalness: 0,
+      side: THREE.FrontSide,
+    });
 
-    // Pending (unsaved) blue pin marker
-    const pendingDot = new THREE.Mesh(
-      new THREE.SphereGeometry(0.019, 24, 24),
-      new THREE.MeshStandardMaterial({
-        color: 0x2563eb,
-        emissive: 0x1e40af,
-        emissiveIntensity: 0.4,
-        roughness: 0.25,
-      })
-    );
-    const pendingHalo = new THREE.Mesh(
-      new THREE.RingGeometry(0.023, 0.03, 28),
-      new THREE.MeshBasicMaterial({
-        color: 0x2563eb,
-        transparent: true,
-        opacity: 0.45,
-        side: THREE.DoubleSide,
-      })
-    );
-    pendingDot.add(pendingHalo);
-    pendingDot.visible = false;
-    modelGroup.add(pendingDot);
+    // Translucent miniature blue `📍` pushpin preview for hover in Pin Placement Mode
+    const hoverPin = createPushpinGroup({
+      color: '#2563eb',
+      emissive: '#1d4ed8',
+      emissiveIntensity: 0.3,
+      opacity: 0.72,
+      headRadius: 0.0085,
+      selected: false,
+    });
+    hoverPin.visible = false;
+    modelGroup.add(hoverPin);
 
-    const muscleMeshes: Array<{ mesh: THREE.Mesh; isEnvelope: boolean }> = [];
-    const boneMeshes: THREE.Mesh[] = [];
-    const jointMeshes: THREE.Mesh[] = [];
+    // Pending (unsaved) miniature blue `📍` pushpin
+    const pendingPinGroup = createPushpinGroup({
+      color: '#2563eb',
+      emissive: '#1e40af',
+      emissiveIntensity: 0.35,
+      opacity: 0.96,
+      headRadius: 0.0095,
+      selected: true,
+    });
+    pendingPinGroup.visible = false;
+    modelGroup.add(pendingPinGroup);
+
+    const maleMuscleMeshes: Array<{ mesh: THREE.Mesh; isEnvelope: boolean }> = [];
+    const maleBoneMeshes: THREE.Mesh[] = [];
+    const maleJointMeshes: THREE.Mesh[] = [];
+    const femaleMuscleMeshes: THREE.Mesh[] = [];
+    const femaleBoneMeshes: THREE.Mesh[] = [];
+    const femaleJointMeshes: THREE.Mesh[] = [];
+    const femaleSkinMeshes: THREE.Mesh[] = [];
 
     const cameraAnim = {
       active: false,
@@ -359,35 +556,51 @@ export function Viewport3D({
       progress: 1,
     };
 
+    const dracoLoader = new DRACOLoader();
+    dracoLoader.setDecoderPath(`${import.meta.env.BASE_URL}draco/`);
+    const gltfLoader = new GLTFLoader();
+    gltfLoader.setDRACOLoader(dracoLoader);
+    gltfLoader.setMeshoptDecoder(MeshoptDecoder);
+
     stateRef.current = {
       scene,
       camera,
       controls,
       renderer,
+      gltfLoader,
       modelGroup,
-      muscleGroup,
-      boneGroup,
-      jointGroup,
+      maleRoot,
+      femaleRoot,
+      maleMuscleGroup,
+      maleBoneGroup,
+      maleJointGroup,
+      femaleMuscleGroup,
+      femaleBoneGroup,
+      femaleJointGroup,
+      femaleSkinGroup,
       pinsGroup,
       muscleMaterial,
-      hoverDot,
-      pendingDot,
-      muscleMeshes,
-      boneMeshes,
-      jointMeshes,
+      boneMaterial,
+      jointMaterial,
+      skinContourMaterial,
+      hoverPin,
+      pendingPinGroup,
+      maleMuscleMeshes,
+      maleBoneMeshes,
+      maleJointMeshes,
+      femaleMuscleMeshes,
+      femaleBoneMeshes,
+      femaleJointMeshes,
+      femaleSkinMeshes,
+      femaleLoaded: false,
+      femaleLoading: false,
       cameraAnim,
     };
-
-    // Load bundled Z-Anatomy Draco GLBs using BASE_URL-safe paths
-    const dracoLoader = new DRACOLoader();
-    dracoLoader.setDecoderPath(`${import.meta.env.BASE_URL}draco/`);
-    const gltfLoader = new GLTFLoader();
-    gltfLoader.setDRACOLoader(dracoLoader);
 
     const modelBase = `${import.meta.env.BASE_URL}models/z-anatomy/`;
     let cancelled = false;
 
-    const loadModels = async () => {
+    const loadMaleModels = async () => {
       try {
         setLoadingText('Loading 3D Anatomy (6.1 MB Draco)...');
         const [skelGltf, muscGltf, jointGltf] = await Promise.all([
@@ -397,18 +610,18 @@ export function Viewport3D({
         ]);
         if (cancelled) return;
 
-        boneGroup.add(skelGltf.scene);
+        maleBoneGroup.add(skelGltf.scene);
         skelGltf.scene.traverse((child) => {
           if ((child as THREE.Mesh).isMesh) {
             const mesh = child as THREE.Mesh;
             mesh.material = boneMaterial;
             mesh.castShadow = true;
             mesh.receiveShadow = true;
-            boneMeshes.push(mesh);
+            maleBoneMeshes.push(mesh);
           }
         });
 
-        muscleGroup.add(muscGltf.scene);
+        maleMuscleGroup.add(muscGltf.scene);
         muscGltf.scene.traverse((child) => {
           if ((child as THREE.Mesh).isMesh) {
             const mesh = child as THREE.Mesh;
@@ -418,26 +631,26 @@ export function Viewport3D({
             mesh.castShadow = true;
             mesh.receiveShadow = true;
             mesh.visible = !env;
-            muscleMeshes.push({ mesh, isEnvelope: env });
+            maleMuscleMeshes.push({ mesh, isEnvelope: env });
           }
         });
 
-        jointGroup.add(jointGltf.scene);
+        maleJointGroup.add(jointGltf.scene);
         jointGltf.scene.traverse((child) => {
           if ((child as THREE.Mesh).isMesh) {
             const mesh = child as THREE.Mesh;
             mesh.material = jointMaterial;
             mesh.castShadow = false;
             mesh.receiveShadow = true;
-            jointMeshes.push(mesh);
+            maleJointMeshes.push(mesh);
           }
         });
 
         // Normalize combined body upright so feet sit at y = 0, height = 1.82
-        rawAnatomy.updateMatrixWorld(true);
+        maleRoot.updateMatrixWorld(true);
         const box = new THREE.Box3();
-        box.expandByObject(boneGroup);
-        box.expandByObject(muscleGroup);
+        box.expandByObject(maleBoneGroup);
+        box.expandByObject(maleMuscleGroup);
 
         const size = new THREE.Vector3();
         const center = new THREE.Vector3();
@@ -445,17 +658,19 @@ export function Viewport3D({
         box.getCenter(center);
 
         const scale = size.y > 0 ? 1.82 / size.y : 1;
-        rawAnatomy.scale.setScalar(scale);
-        rawAnatomy.position.set(
+        maleRoot.scale.setScalar(scale);
+        maleRoot.position.set(
           -center.x * scale,
           -box.min.y * scale,
           -center.z * scale
         );
         modelGroup.updateMatrixWorld(true);
 
-        boneGroup.visible = propsRef.current.showBones;
-        jointGroup.visible = propsRef.current.showJoints;
-        setLoadingText('');
+        maleBoneGroup.visible = propsRef.current.showBones;
+        maleJointGroup.visible = propsRef.current.showJoints;
+        if (propsRef.current.bodySex === 'male') {
+          setLoadingText('');
+        }
       } catch (err) {
         if (!cancelled) {
           console.error('Failed to load Z-Anatomy models:', err);
@@ -464,7 +679,7 @@ export function Viewport3D({
       }
     };
 
-    loadModels();
+    loadMaleModels();
 
     // Unified PointerEvents raycasting (30px drag-vs-click threshold)
     const raycaster = new THREE.Raycaster();
@@ -484,19 +699,31 @@ export function Viewport3D({
 
     const getPickableAnatomyMeshes = (): THREE.Object3D[] => {
       const targets: THREE.Object3D[] = [];
-      // Ignore hidden or fully transparent muscle meshes so users pin directly onto bones/joints
-      if (propsRef.current.muscleOpacity > 0.05 && muscleGroup.visible) {
-        for (const entry of muscleMeshes) {
-          if (entry.mesh.visible) targets.push(entry.mesh);
+      const isFemale = propsRef.current.bodySex === 'female';
+      const activeMuscleGroup = isFemale ? femaleMuscleGroup : maleMuscleGroup;
+      const activeBoneGroup = isFemale ? femaleBoneGroup : maleBoneGroup;
+      const activeJointGroup = isFemale ? femaleJointGroup : maleJointGroup;
+
+      if (propsRef.current.muscleOpacity > 0.05 && activeMuscleGroup.visible) {
+        if (isFemale) {
+          for (const m of femaleMuscleMeshes) {
+            if (m.visible) targets.push(m);
+          }
+        } else {
+          for (const entry of maleMuscleMeshes) {
+            if (entry.mesh.visible) targets.push(entry.mesh);
+          }
         }
       }
-      if (propsRef.current.showBones && boneGroup.visible) {
-        for (const m of boneMeshes) {
+      if (propsRef.current.showBones && activeBoneGroup.visible) {
+        const list = isFemale ? femaleBoneMeshes : maleBoneMeshes;
+        for (const m of list) {
           if (m.visible) targets.push(m);
         }
       }
-      if (propsRef.current.showJoints && jointGroup.visible) {
-        for (const m of jointMeshes) {
+      if (propsRef.current.showJoints && activeJointGroup.visible) {
+        const list = isFemale ? femaleJointMeshes : maleJointMeshes;
+        for (const m of list) {
           if (m.visible) targets.push(m);
         }
       }
@@ -513,7 +740,9 @@ export function Viewport3D({
         const meta = resolveMeshMetadata(hit.object);
         if (!meta) continue;
         const local = modelGroup.worldToLocal(hit.point.clone());
-        const formatted = formatAnatomyName(meta.rawName);
+        const formatted = meta.openAnatomyLabel
+          ? formatOpenAnatomyLabel(meta.rawName, meta.openAnatomyLabel)
+          : formatAnatomyName(meta.rawName);
         return {
           rawName: meta.rawName,
           displayName: formatted.displayName,
@@ -551,21 +780,23 @@ export function Viewport3D({
       if (isPointerDown) return;
 
       if (propsRef.current.pinMode) {
-        // In Pin Placement Mode, strictly ignore existing injury pins and show translucent blue dot
         setHoveredPinTooltip(null);
         const hit = raycastAnatomy(e);
         if (hit) {
-          hoverDot.position.set(hit.localPoint.x, hit.localPoint.y, hit.localPoint.z);
-          hoverDot.visible = true;
+          hoverPin.position.set(hit.localPoint.x, hit.localPoint.y, hit.localPoint.z);
+          hoverPin.quaternion.setFromUnitVectors(
+            UP_AXIS,
+            computePushpinDirection(hit.localPoint.x, hit.localPoint.y, hit.localPoint.z)
+          );
+          hoverPin.visible = true;
           renderer.domElement.style.cursor = 'crosshair';
         } else {
-          hoverDot.visible = false;
+          hoverPin.visible = false;
           renderer.domElement.style.cursor = 'grab';
         }
         propsRef.current.onHoverStructure?.(hit);
       } else {
-        // In Browse Mode, allow hovering/selecting existing injury pins
-        hoverDot.visible = false;
+        hoverPin.visible = false;
         propsRef.current.onHoverStructure?.(null);
         const pinHit = raycastPins(e);
         if (pinHit) {
@@ -612,7 +843,7 @@ export function Viewport3D({
     };
 
     const onPointerLeave = () => {
-      hoverDot.visible = false;
+      hoverPin.visible = false;
       setHoveredPinTooltip(null);
       propsRef.current.onHoverStructure?.(null);
     };
@@ -646,13 +877,14 @@ export function Viewport3D({
           cameraAnim.active = false;
         }
       }
-      // Keep pin halo rings facing the camera
+      // Keep selection halo rings facing the camera
       for (const child of pinsGroup.children) {
         const ring = child.getObjectByName('pinHalo');
         if (ring) ring.lookAt(camera.position);
       }
-      if (pendingDot.visible) {
-        pendingHalo.lookAt(camera.position);
+      if (pendingPinGroup.visible) {
+        const ring = pendingPinGroup.getObjectByName('pinHalo');
+        if (ring) ring.lookAt(camera.position);
       }
       controls.update();
       renderer.render(scene, camera);
@@ -674,6 +906,7 @@ export function Viewport3D({
       muscleMaterial.dispose();
       boneMaterial.dispose();
       jointMaterial.dispose();
+      skinContourMaterial.dispose();
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
@@ -682,18 +915,169 @@ export function Viewport3D({
     };
   }, []);
 
-  // Sync Anatomy Layers
+  // Toggle Male/Female visibility and lazy-load Female model on first use
   useEffect(() => {
     const s = stateRef.current;
     if (!s) return;
-    s.muscleGroup.visible = muscleOpacity > 0.02;
+
+    s.maleRoot.visible = bodySex === 'male';
+    s.femaleRoot.visible = bodySex === 'female';
+
+    if (bodySex !== 'female' || s.femaleLoaded || s.femaleLoading) {
+      if (bodySex === 'male' && s.maleMuscleMeshes.length > 0) {
+        setLoadingText('');
+      }
+      return;
+    }
+
+    s.femaleLoading = true;
+    setLoadError(null);
+    setLoadingText('Loading Female 3D Anatomy...');
+
+    const base = `${import.meta.env.BASE_URL}models/open-anatomy/`;
+
+    Promise.all([
+      s.gltfLoader.loadAsync(`${base}anatomy-female.glb`),
+      fetch(`${base}catalog.json`).then((r) => {
+        if (!r.ok) throw new Error(`Failed to load female catalog (${r.status})`);
+        return r.json() as Promise<CatalogEntry[]>;
+      }),
+    ])
+      .then(([gltf, catalog]) => {
+        if (stateRef.current !== s) return;
+
+        const catalogMap = new Map<string, CatalogEntry>();
+        for (const entry of catalog) {
+          catalogMap.set(entry.key, entry);
+        }
+
+        const meshesToClassify: Array<{ mesh: THREE.Mesh; entry: CatalogEntry | null }> = [];
+        gltf.scene.traverse((child) => {
+          if ((child as THREE.Mesh).isMesh) {
+            const mesh = child as THREE.Mesh;
+            meshesToClassify.push({
+              mesh,
+              entry: resolveCatalogEntry(mesh, catalogMap),
+            });
+          }
+        });
+
+        // Attach scene under femaleRoot temporarily? Better: reparent classified meshes
+        // into layer groups while preserving world transforms.
+        gltf.scene.updateMatrixWorld(true);
+        const femaleMuscRaw = new THREE.Group();
+        const femaleBoneRaw = new THREE.Group();
+        const femaleJointRaw = new THREE.Group();
+        const femaleSkinRaw = new THREE.Group();
+
+        for (const { mesh, entry } of meshesToClassify) {
+          if (!entry) {
+            mesh.visible = false;
+            continue;
+          }
+
+          if (entry.system === 'muscles') {
+            mesh.material = s.muscleMaterial;
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
+            mesh.userData.anatomyLayer = 'Muscle';
+            mesh.userData.openAnatomyLabel = entry.label;
+            mesh.name = entry.key;
+            femaleMuscRaw.attach(mesh);
+            s.femaleMuscleMeshes.push(mesh);
+          } else if (entry.system === 'skeleton') {
+            mesh.material = s.boneMaterial;
+            mesh.castShadow = true;
+            mesh.receiveShadow = true;
+            mesh.userData.anatomyLayer = 'Bone';
+            mesh.userData.openAnatomyLabel = entry.label;
+            mesh.name = entry.key;
+            femaleBoneRaw.attach(mesh);
+            s.femaleBoneMeshes.push(mesh);
+          } else if (entry.system === 'joints') {
+            mesh.material = s.jointMaterial;
+            mesh.castShadow = false;
+            mesh.receiveShadow = true;
+            mesh.userData.anatomyLayer = 'Joint';
+            mesh.userData.openAnatomyLabel = entry.label;
+            mesh.name = entry.key;
+            femaleJointRaw.attach(mesh);
+            s.femaleJointMeshes.push(mesh);
+          } else if (entry.system === 'skin') {
+            mesh.material = s.skinContourMaterial;
+            mesh.castShadow = false;
+            mesh.receiveShadow = false;
+            mesh.renderOrder = 2;
+            mesh.name = entry.key;
+            femaleSkinRaw.attach(mesh);
+            s.femaleSkinMeshes.push(mesh);
+          } else {
+            // Hide organs, vessels, nerves for clean MSK Warm Studio Clay look
+            mesh.visible = false;
+          }
+        }
+
+        s.femaleMuscleGroup.add(femaleMuscRaw);
+        s.femaleBoneGroup.add(femaleBoneRaw);
+        s.femaleJointGroup.add(femaleJointRaw);
+        s.femaleSkinGroup.add(femaleSkinRaw);
+
+        // Normalize female model to match maleRoot height (1.82), feet at y = 0, centered X/Z
+        s.femaleRoot.updateMatrixWorld(true);
+        const box = new THREE.Box3();
+        for (const m of s.femaleMuscleMeshes) box.expandByObject(m);
+        for (const m of s.femaleBoneMeshes) box.expandByObject(m);
+
+        const size = new THREE.Vector3();
+        const center = new THREE.Vector3();
+        box.getSize(size);
+        box.getCenter(center);
+
+        const scale = size.y > 0 ? 1.82 / size.y : 1;
+        s.femaleRoot.scale.setScalar(scale);
+        s.femaleRoot.position.set(
+          -center.x * scale,
+          -box.min.y * scale,
+          -center.z * scale
+        );
+        s.modelGroup.updateMatrixWorld(true);
+
+        // Apply current layer visibility immediately
+        s.femaleMuscleGroup.visible = propsRef.current.muscleOpacity > 0.02;
+        s.femaleBoneGroup.visible = propsRef.current.showBones;
+        s.femaleJointGroup.visible = propsRef.current.showJoints;
+        s.femaleSkinGroup.visible = propsRef.current.muscleOpacity > 0.05;
+
+        s.femaleLoaded = true;
+        s.femaleLoading = false;
+        setLoadingText('');
+      })
+      .catch((err) => {
+        if (stateRef.current !== s) return;
+        s.femaleLoading = false;
+        console.error('Failed to load female anatomy model:', err);
+        setLoadingText('');
+        setLoadError(err instanceof Error ? err.message : 'Failed to load female 3D anatomy');
+      });
+  }, [bodySex]);
+
+  // Sync Anatomy Layers across both Male & Female roots
+  useEffect(() => {
+    const s = stateRef.current;
+    if (!s) return;
+    const musclesVisible = muscleOpacity > 0.02;
+    s.maleMuscleGroup.visible = musclesVisible;
+    s.femaleMuscleGroup.visible = musclesVisible;
     s.muscleMaterial.opacity = muscleOpacity;
     s.muscleMaterial.transparent = muscleOpacity < 0.99;
     s.muscleMaterial.depthWrite = muscleOpacity > 0.85;
     s.muscleMaterial.needsUpdate = true;
 
-    s.boneGroup.visible = showBones;
-    s.jointGroup.visible = showJoints;
+    s.maleBoneGroup.visible = showBones;
+    s.femaleBoneGroup.visible = showBones;
+    s.maleJointGroup.visible = showJoints;
+    s.femaleJointGroup.visible = showJoints;
+    s.femaleSkinGroup.visible = muscleOpacity > 0.05;
   }, [muscleOpacity, showBones, showJoints]);
 
   // Sync pending pin marker
@@ -701,17 +1085,21 @@ export function Viewport3D({
     const s = stateRef.current;
     if (!s) return;
     if (pendingPin) {
-      s.pendingDot.position.set(pendingPin.posX, pendingPin.posY, pendingPin.posZ);
-      s.pendingDot.visible = true;
+      s.pendingPinGroup.position.set(pendingPin.posX, pendingPin.posY, pendingPin.posZ);
+      s.pendingPinGroup.quaternion.setFromUnitVectors(
+        UP_AXIS,
+        computePushpinDirection(pendingPin.posX, pendingPin.posY, pendingPin.posZ)
+      );
+      s.pendingPinGroup.visible = true;
     } else {
-      s.pendingDot.visible = false;
+      s.pendingPinGroup.visible = false;
     }
     if (!pinMode) {
-      s.hoverDot.visible = false;
+      s.hoverPin.visible = false;
     }
   }, [pendingPin, pinMode]);
 
-  // Sync saved 3D injury pins in modelGroup local coordinates
+  // Sync saved 3D `📍` injury pushpins in modelGroup local coordinates
   useEffect(() => {
     const s = stateRef.current;
     if (!s) return;
@@ -735,38 +1123,24 @@ export function Viewport3D({
     for (const injury of injuries) {
       const visual = getPinVisualStyle(injury.severity, injury.status);
       const isSelected = injury.id === selectedInjuryId;
-      const radius = isSelected ? 0.024 : injury.status === 'Resolved' ? 0.017 : 0.02;
+      const headRadius = isSelected
+        ? 0.0108
+        : injury.status === 'Resolved'
+        ? 0.007
+        : 0.0085;
 
-      const pinHolder = new THREE.Group();
+      const pinHolder = createPushpinGroup({
+        color: visual.hex,
+        opacity: visual.opacity,
+        headRadius,
+        selected: isSelected,
+        injuryId: injury.id,
+      });
       pinHolder.position.set(injury.posX, injury.posY, injury.posZ);
-      pinHolder.userData.injuryId = injury.id;
-
-      const sphere = new THREE.Mesh(
-        new THREE.SphereGeometry(radius, 24, 24),
-        new THREE.MeshStandardMaterial({
-          color: new THREE.Color(visual.hex),
-          roughness: 0.28,
-          metalness: 0.05,
-          transparent: visual.opacity < 1,
-          opacity: visual.opacity,
-        })
+      pinHolder.quaternion.setFromUnitVectors(
+        UP_AXIS,
+        computePushpinDirection(injury.posX, injury.posY, injury.posZ)
       );
-      sphere.userData.injuryId = injury.id;
-      pinHolder.add(sphere);
-
-      // Crisp halo ring (stone-900 when selected, gallery-white otherwise)
-      const halo = new THREE.Mesh(
-        new THREE.RingGeometry(radius * 1.2, radius * (isSelected ? 1.65 : 1.45), 28),
-        new THREE.MeshBasicMaterial({
-          color: isSelected ? 0x1c1917 : 0xffffff,
-          transparent: true,
-          opacity: isSelected ? 0.92 : visual.opacity * 0.88,
-          side: THREE.DoubleSide,
-        })
-      );
-      halo.name = 'pinHalo';
-      halo.userData.injuryId = injury.id;
-      pinHolder.add(halo);
 
       s.pinsGroup.add(pinHolder);
     }
@@ -801,7 +1175,6 @@ export function Viewport3D({
     if (!s || !focusPoint) return;
 
     const target = new THREE.Vector3(focusPoint.x, focusPoint.y, focusPoint.z);
-    // Position camera slightly in front/side along the radial direction from spine
     const radial = new THREE.Vector3(focusPoint.x, 0, focusPoint.z);
     if (radial.lengthSq() < 0.002) {
       radial.set(0, 0, 1);
