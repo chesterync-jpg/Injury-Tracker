@@ -1,5 +1,5 @@
 import { FormEvent, useState } from 'react';
-import { Check, Plus, X } from 'lucide-react';
+import { Check, Plus, Sparkles, X } from 'lucide-react';
 import {
   getPinVisualStyle,
   getTodayIso,
@@ -34,19 +34,28 @@ export function InjuryForm({
   onSubmit,
   onCancel,
 }: InjuryFormProps) {
+  const prefill = pendingPin?.prefill;
   const [bodyPart, setBodyPart] = useState(
     existingInjury?.bodyPart ?? pendingPin?.bodyPart ?? ''
   );
-  const [date, setDate] = useState(existingInjury?.date ?? defaultDate ?? getTodayIso());
-  const [nature, setNature] = useState(existingInjury?.nature ?? 'Tendonitis');
-  const [severity, setSeverity] = useState(existingInjury?.severity ?? 5);
-  const [duration, setDuration] = useState(existingInjury?.duration ?? '1 week');
+  const [date, setDate] = useState(
+    existingInjury?.date ?? prefill?.date ?? defaultDate ?? getTodayIso()
+  );
+  const [nature, setNature] = useState(existingInjury?.nature ?? prefill?.nature ?? 'Tendonitis');
+  const [severity, setSeverity] = useState(existingInjury?.severity ?? prefill?.severity ?? 5);
+  const [duration, setDuration] = useState(existingInjury?.duration ?? prefill?.duration ?? '1 week');
   const [selectedTags, setSelectedTags] = useState<string[]>(
-    existingInjury ? parseSkillTags(existingInjury.skillTag) : []
+    existingInjury
+      ? parseSkillTags(existingInjury.skillTag)
+      : prefill?.skillTag
+      ? parseSkillTags(prefill.skillTag)
+      : []
   );
   const [customTagInput, setCustomTagInput] = useState('');
-  const [status, setStatus] = useState<InjuryStatus>(existingInjury?.status ?? 'Active');
-  const [remarks, setRemarks] = useState(existingInjury?.remarks ?? '');
+  const [status, setStatus] = useState<InjuryStatus>(
+    existingInjury?.status ?? prefill?.status ?? 'Active'
+  );
+  const [remarks, setRemarks] = useState(existingInjury?.remarks ?? prefill?.remarks ?? '');
 
   const layer = existingInjury?.layer ?? pendingPin?.layer ?? 'Muscle';
   const posX = existingInjury?.posX ?? pendingPin?.posX ?? 0;
@@ -122,6 +131,16 @@ export function InjuryForm({
       </div>
 
       <div className="flex-1 space-y-4 overflow-y-auto px-4 py-4">
+        {mode === 'create' && prefill?.fromGemini && (
+          <div className="flex items-start gap-2 rounded-xl border border-indigo-200 bg-indigo-50/80 px-3 py-2 text-[11px] leading-relaxed text-indigo-900">
+            <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-indigo-600" />
+            <span>
+              <strong>Pre-filled from Gemini</strong> — review details, tap the 3D body if you
+              want to nudge the pin spot, then hit Save.
+            </span>
+          </div>
+        )}
+
         {/* Auto-detected Body Part */}
         <div>
           <label className="mb-1 block text-xs font-semibold text-stone-700">

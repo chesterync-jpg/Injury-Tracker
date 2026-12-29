@@ -10,6 +10,12 @@ import {
   formatAnatomyName,
   isEnvelopeTissue,
 } from '../lib/anatomyNaming';
+import {
+  AnatomyMeshCandidate,
+  AnatomyPinResolver,
+  findBestAnatomyCandidate,
+  resolveMeshSurfacePoint,
+} from '../lib/anatomySearch';
 import { morphMaleToFemale, unmorphFemaleToMale } from '../lib/femaleMorph';
 import { getStylePreset } from '../lib/styles';
 import {
@@ -35,6 +41,7 @@ interface Viewport3DProps {
   onPlacePin: (placement: PendingPinPlacement) => void;
   onSelectInjury: (id: string) => void;
   onHoverStructure?: (hit: AnatomyHitInfo | null) => void;
+  onResolverReady?: (resolver: AnatomyPinResolver) => void;
 }
 
 const DRAG_THRESHOLD_PX = 30;
@@ -230,6 +237,7 @@ export function Viewport3D({
   onPlacePin,
   onSelectInjury,
   onHoverStructure,
+  onResolverReady,
 }: Viewport3DProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [loadingText, setLoadingText] = useState<string>('Loading Warm Studio Clay anatomy...');
@@ -289,6 +297,7 @@ export function Viewport3D({
     onPlacePin,
     onSelectInjury,
     onHoverStructure,
+    onResolverReady,
   });
   propsRef.current = {
     bodySex,
@@ -300,6 +309,7 @@ export function Viewport3D({
     onPlacePin,
     onSelectInjury,
     onHoverStructure,
+    onResolverReady,
   };
 
   /**
@@ -711,6 +721,53 @@ export function Viewport3D({
         maleBoneGroup.visible = propsRef.current.showBones;
         maleJointGroup.visible = propsRef.current.showJoints;
         currentState.maleLoaded = true;
+
+        // Build anatomical name -> 3D outer-surface resolver for Gemini deep links & Sheet auto-pinning
+        const candidates: AnatomyMeshCandidate[] = [];
+        for (const entry of maleMuscleMeshes) {
+          if (entry.isEnvelope) continue;
+          const meta = resolveMeshMetadata(entry.mesh);
+          if (!meta) continue;
+          const formatted = formatAnatomyName(meta.rawName);
+          candidates.push({
+            mesh: entry.mesh,
+            rawName: meta.rawName,
+            displayName: formatted.displayName,
+            side: formatted.side,
+            layer: 'Muscle',
+          });
+        }
+        for (const mesh of maleBoneMeshes) {
+          const meta = resolveMeshMetadata(mesh);
+          if (!meta) continue;
+          const formatted = formatAnatomyName(meta.rawName);
+          candidates.push({
+            mesh,
+            rawName: meta.rawName,
+            displayName: formatted.displayName,
+            side: formatted.side,
+            layer: 'Bone',
+          });
+        }
+        for (const mesh of maleJointMeshes) {
+          const meta = resolveMeshMetadata(mesh);
+          if (!meta) continue;
+          const formatted = formatAnatomyName(meta.rawName);
+          candidates.push({
+            mesh,
+            rawName: meta.rawName,
+            displayName: formatted.displayName,
+            side: formatted.side,
+            layer: 'Joint',
+          });
+        }
+
+        const resolver: AnatomyPinResolver = (query, preferredLayer) => {
+          const best = findBestAnatomyCandidate(query, candidates, preferredLayer);
+          if (!best) return null;
+          return resolveMeshSurfacePoint(best, modelGroup);
+        };
+        propsRef.current.onResolverReady?.(resolver);
 
         // If the user persisted Female mode in localStorage, sculpt immediately after male loads
         if (propsRef.current.bodySex === 'female') {

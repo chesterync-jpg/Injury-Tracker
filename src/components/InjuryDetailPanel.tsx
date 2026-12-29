@@ -1,10 +1,11 @@
-import { FormEvent, useState } from 'react';
+import { FormEvent, useEffect, useState } from 'react';
 import {
   ArrowLeft,
   Calendar,
   Clock,
   Pencil,
   Plus,
+  Sparkles,
   Trash2,
   Activity,
 } from 'lucide-react';
@@ -18,10 +19,21 @@ import {
   parseSkillTags,
 } from '../types/injury';
 
+export interface CheckInDraft {
+  date?: string;
+  severity?: number;
+  status?: InjuryStatus;
+  notes?: string;
+  fromGemini?: boolean;
+  seq: number;
+}
+
 interface InjuryDetailPanelProps {
   injury: InjuryRecord;
   checkIns: CheckInRecord[];
   saving: boolean;
+  initialCheckInDraft?: CheckInDraft | null;
+  onClearCheckInDraft?: () => void;
   onBack: () => void;
   onEdit: () => void;
   onQuickStatusChange: (status: InjuryStatus) => Promise<void>;
@@ -34,6 +46,8 @@ export function InjuryDetailPanel({
   injury,
   checkIns,
   saving,
+  initialCheckInDraft,
+  onClearCheckInDraft,
   onBack,
   onEdit,
   onQuickStatusChange,
@@ -42,12 +56,23 @@ export function InjuryDetailPanel({
   onDeleteCheckIn,
 }: InjuryDetailPanelProps) {
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [showCheckInForm, setShowCheckInForm] = useState(false);
+  const [showCheckInForm, setShowCheckInForm] = useState(Boolean(initialCheckInDraft));
 
-  const [ciDate, setCiDate] = useState(getTodayIso());
-  const [ciSeverity, setCiSeverity] = useState(injury.severity);
-  const [ciStatus, setCiStatus] = useState<InjuryStatus>(injury.status);
-  const [ciNotes, setCiNotes] = useState('');
+  const [ciDate, setCiDate] = useState(initialCheckInDraft?.date ?? getTodayIso());
+  const [ciSeverity, setCiSeverity] = useState(initialCheckInDraft?.severity ?? injury.severity);
+  const [ciStatus, setCiStatus] = useState<InjuryStatus>(
+    initialCheckInDraft?.status ?? injury.status
+  );
+  const [ciNotes, setCiNotes] = useState(initialCheckInDraft?.notes ?? '');
+
+  useEffect(() => {
+    if (!initialCheckInDraft) return;
+    setShowCheckInForm(true);
+    setCiDate(initialCheckInDraft.date ?? getTodayIso());
+    setCiSeverity(initialCheckInDraft.severity ?? injury.severity);
+    setCiStatus(initialCheckInDraft.status ?? injury.status);
+    setCiNotes(initialCheckInDraft.notes ?? '');
+  }, [initialCheckInDraft, injury.severity, injury.status]);
 
   const visual = getPinVisualStyle(injury.severity, injury.status);
   const tags = parseSkillTags(injury.skillTag);
@@ -70,6 +95,7 @@ export function InjuryDetailPanel({
     await onAddCheckIn(record);
     setCiNotes('');
     setShowCheckInForm(false);
+    onClearCheckInDraft?.();
   };
 
   return (
@@ -247,6 +273,12 @@ export function InjuryDetailPanel({
               onSubmit={handleCheckInSubmit}
               className="mb-4 space-y-3 rounded-xl border border-stone-300 bg-white p-3 shadow-xs"
             >
+              {initialCheckInDraft?.fromGemini && (
+                <div className="flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50/80 px-2.5 py-1.5 text-[11px] font-medium text-indigo-900">
+                  <Sparkles className="h-3 w-3 shrink-0 text-indigo-600" />
+                  Pre-filled check-in from Gemini — confirm &amp; save
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label className="mb-1 block text-[11px] font-semibold text-stone-600">

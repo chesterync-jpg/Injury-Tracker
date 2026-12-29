@@ -558,9 +558,12 @@ function injuryToRow(injury: InjuryRecord): (string | number)[] {
   ];
 }
 
-function rowToInjury(row: string[]): InjuryRecord | null {
-  const id = (row[0] ?? '').trim();
-  if (!id) return null;
+function rowToInjury(row: string[], sheetRowNum: number): InjuryRecord | null {
+  const rawId = (row[0] ?? '').trim();
+  const bodyPart = (row[2] ?? '').trim();
+  // Skip completely empty rows, but allow manually/Gemini-added Sheet rows missing an ID
+  if (!rawId && !bodyPart) return null;
+  const id = rawId || `pin_sheet_${sheetRowNum}`;
   const layerRaw = (row[3] ?? 'Muscle').trim();
   const layer: AnatomyLayer =
     layerRaw === 'Bone' || layerRaw === 'Joint' ? layerRaw : 'Muscle';
@@ -571,7 +574,7 @@ function rowToInjury(row: string[]): InjuryRecord | null {
   return {
     id,
     date: (row[1] ?? '').trim(),
-    bodyPart: (row[2] ?? 'Unknown Structure').trim(),
+    bodyPart: bodyPart || 'Unknown Structure',
     layer,
     nature: (row[4] ?? '').trim(),
     severity: Math.max(1, Math.min(10, Number(row[5]) || 5)),
@@ -628,7 +631,7 @@ export async function fetchAllSheetData(
   const checkInRows = resp.valueRanges?.[1]?.values ?? [];
 
   const injuries = injuryRows
-    .map(rowToInjury)
+    .map((row, idx) => rowToInjury(row, idx + 2))
     .filter((item): item is InjuryRecord => item !== null);
   const checkIns = checkInRows
     .map(rowToCheckIn)
@@ -702,6 +705,63 @@ export async function updateInjuryRow(spreadsheetId: string, injury: InjuryRecor
     },
     { allowInteractiveFallback: true }
   );
+}
+
+/**
+ * Safely backfills auto-resolved `(posX, posY, posZ)` (and generated `id` if blank)
+ * onto an existing Google Sheet row without ever creating duplicate rows.
+ */
+export async function backfillInjuryRowInSheet(
+  spreadsheetId: string,
+  injury: InjuryRecord
+): Promise<boolean> {
+  const range = encodeURIComponent(`${INJURIES_SHEET}!A:C`);
+  const resp = await googleFetch<{ values?: string[][] }>(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${range}`,
+    {},
+    { allowInteractiveFallback: false }
+  );
+  const rows = resp.values ?? [];
+
+  let rowIndex = rows.findIndex((r, i) => i >= 1 && (r[0] ?? '').trim() === injury.id);
+
+  // If the Sheet row had a blank ID, match by synthesized sheet row number or bodyPart + date
+  if (rowIndex < 1 && injury.id.startsWith('pin_sheet_')) {
+    const candidateNum = Number(injury.id.replace('pin_sheet_', ''));
+    if (Number.isInteger(candidateNum) && candidateNum >= 2 && candidateNum <= rows.length) {
+      const candidateRow = rows[candidateNum - 1];
+      if (
+        !(candidateRow?.[0] ?? '').trim() &&
+        (candidateRow?.[2] ?? '').trim().toLowerCase() === injury.bodyPart.toLowerCase()
+      ) {
+        rowIndex = candidateNum - 1;
+      }
+    }
+  }
+
+  if (rowIndex < 1) {
+    rowIndex = rows.findIndex(
+      (r, i) =>
+        i >= 1 &&
+        !(r[0] ?? '').trim() &&
+        (r[2] ?? '').trim().toLowerCase() === injury.bodyPart.toLowerCase() &&
+        (r[1] ?? '').trim() === injury.date
+    );
+  }
+
+  if (rowIndex < 1) return false;
+
+  const sheetRowNum = rowIndex + 1;
+  const targetRange = encodeURIComponent(`${INJURIES_SHEET}!A${sheetRowNum}:M${sheetRowNum}`);
+  await googleFetch(
+    `https://sheets.googleapis.com/v4/spreadsheets/${spreadsheetId}/values/${targetRange}?valueInputOption=USER_ENTERED`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ values: [injuryToRow(injury)] }),
+    },
+    { allowInteractiveFallback: false }
+  );
+  return true;
 }
 
 export async function deleteInjuryAndCheckIns(

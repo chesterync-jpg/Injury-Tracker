@@ -35,6 +35,16 @@ export interface PendingPinPlacement {
   posX: number;
   posY: number;
   posZ: number;
+  prefill?: {
+    date?: string;
+    nature?: string;
+    severity?: number;
+    duration?: string;
+    skillTag?: string;
+    status?: InjuryStatus;
+    remarks?: string;
+    fromGemini?: boolean;
+  };
 }
 
 export const SKILL_TAG_PRESETS = [

@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Calendar as CalendarIcon,
+  Check,
   ChevronDown,
   ChevronUp,
   Cloud,
   CloudOff,
+  Copy,
   Crosshair,
   ExternalLink,
   Layers,
@@ -15,15 +17,24 @@ import {
   RefreshCw,
   RotateCcw,
   ShieldCheck,
+  Sparkles,
   Upload,
   X,
 } from 'lucide-react';
 import { CameraPreset, Viewport3D } from './components/Viewport3D';
 import { CalendarDayPicker } from './components/CalendarDayPicker';
 import { InjuryForm } from './components/InjuryForm';
-import { InjuryDetailPanel } from './components/InjuryDetailPanel';
+import { CheckInDraft, InjuryDetailPanel } from './components/InjuryDetailPanel';
 import { InjuryListPanel } from './components/InjuryListPanel';
 import { AnatomyHitInfo, AnatomyLayer } from './lib/anatomyNaming';
+import { AnatomyPinResolver, needsCoordinateResolution } from './lib/anatomySearch';
+import {
+  clearDeepLinkFromUrl,
+  DeepLinkIntent,
+  findBestMatchingInjuryForCheckIn,
+  GEMINI_GEM_INSTRUCTIONS,
+  parseDeepLinkFromUrl,
+} from './lib/deepLink';
 import { formatDisplayDate, getActiveAndHealingForDate } from './lib/injuryHistory';
 import {
   BodySex,
@@ -46,6 +57,7 @@ import {
   appendGuestImportBatch,
   appendInjuryRow,
   AuthExpiredError,
+  backfillInjuryRowInSheet,
   clearAccessToken,
   deleteCheckInRow,
   deleteInjuryAndCheckIns,
@@ -85,6 +97,18 @@ export default function App() {
     checkIns: CheckInRecord[];
   } | null>(null);
   const [showPrivacyModal, setShowPrivacyModal] = useState<boolean>(false);
+  const [showGeminiModal, setShowGeminiModal] = useState<boolean>(false);
+  const [copiedGemPrompt, setCopiedGemPrompt] = useState<boolean>(false);
+  const [initialLoadDone, setInitialLoadDone] = useState<boolean>(false);
+
+  // Anatomy surface resolver (for Gemini deep links & unpinned Sheet auto-pinning)
+  const resolverRef = useRef<AnatomyPinResolver | null>(null);
+  const [resolverReady, setResolverReady] = useState<boolean>(false);
+  const autoPinnedIdsRef = useRef<Set<string>>(new Set());
+  const [pendingDeepLink, setPendingDeepLink] = useState<DeepLinkIntent | null>(() =>
+    typeof window !== 'undefined' ? parseDeepLinkFromUrl(window.location.search) : null
+  );
+  const [checkInDraft, setCheckInDraft] = useState<CheckInDraft | null>(null);
 
   // 3D Viewport & Anatomy Layer state
   const [bodySex, setBodySex] = useState<BodySex>(() => {
@@ -206,6 +230,7 @@ export default function App() {
             () => setSessionExpired(true)
           );
           await syncSheetById(activeSheetId, { silent: true });
+          if (!cancelled) setInitialLoadDone(true);
           return;
         }
         const refreshed = await trySilentGoogleRefresh();
@@ -222,6 +247,7 @@ export default function App() {
         } else {
           setSessionExpired(true);
         }
+        if (!cancelled) setInitialLoadDone(true);
       };
 
       void restore();
@@ -242,6 +268,7 @@ export default function App() {
       setCheckIns(guest.checkIns);
       setAuthMode('guest');
     }
+    setInitialLoadDone(true);
   }, [syncSheetById]);
 
   // Auto-refresh token & Sheet whenever the user returns to the app tab/PWA
@@ -396,10 +423,152 @@ export default function App() {
     });
   };
 
-  const handlePlacePin = (placement: PendingPinPlacement) => {
-    setPendingPin(placement);
+  // Option 1: Consume Gemini Chat / Gem deep links (?add=1&... or ?checkin=1&...)
+  useEffect(() => {
+    if (!pendingDeepLink || !resolverReady) return;
+    if (pendingDeepLink.type === 'checkin' && !initialLoadDone) return;
+
+    const resolver = resolverRef.current;
+    if (!resolver) return;
+
+    const intent = pendingDeepLink;
+    setPendingDeepLink(null);
+    clearDeepLinkFromUrl();
+
+    if (intent.type === 'checkin') {
+      const match = findBestMatchingInjuryForCheckIn(injuries, intent);
+      if (match) {
+        setPinMode(false);
+        setPendingPin(null);
+        setEditingInjuryId(null);
+        setSelectedDate(null);
+        setSelectedInjuryId(match.id);
+        setCheckInDraft((prev) => ({
+          date: intent.date,
+          severity: intent.severity,
+          status: intent.status,
+          notes: intent.notes,
+          fromGemini: true,
+          seq: (prev?.seq ?? 0) + 1,
+        }));
+        setDrawerHeight('half');
+        setFocusPoint((prev) => ({
+          x: match.posX,
+          y: match.posY,
+          z: match.posZ,
+          layer: match.layer,
+          seq: (prev?.seq ?? 0) + 1,
+        }));
+        return;
+      }
+      // No existing injury matched -> fall through gracefully to pre-filled New Pin
+    }
+
+    const bodyPartQuery = intent.bodyPart ?? '';
+    if (!bodyPartQuery) return;
+    const resolved = resolver(
+      bodyPartQuery,
+      intent.type === 'add' ? intent.layer : undefined
+    );
+
+    const nextPending: PendingPinPlacement = {
+      bodyPart: resolved?.displayName ?? bodyPartQuery,
+      rawMeshName: resolved?.rawName ?? '',
+      layer: resolved?.layer ?? (intent.type === 'add' ? intent.layer : undefined) ?? 'Muscle',
+      posX: resolved?.posX ?? 0,
+      posY: resolved?.posY ?? 0.92,
+      posZ: resolved?.posZ ?? 0.1,
+      prefill: {
+        date: intent.date,
+        nature: intent.type === 'add' ? intent.nature : undefined,
+        severity: intent.severity,
+        duration: intent.type === 'add' ? intent.duration : undefined,
+        skillTag: intent.type === 'add' ? intent.skillTag : undefined,
+        status: intent.status,
+        remarks: intent.type === 'add' ? intent.remarks : intent.notes,
+        fromGemini: true,
+      },
+    };
+
+    setSelectedDate(null);
     setSelectedInjuryId(null);
     setEditingInjuryId(null);
+    setCheckInDraft(null);
+    setPinMode(true);
+    setPendingPin(nextPending);
+    setDrawerHeight('half');
+    setFocusPoint((prev) => ({
+      x: nextPending.posX,
+      y: nextPending.posY,
+      z: nextPending.posZ,
+      layer: nextPending.layer,
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+  }, [pendingDeepLink, resolverReady, initialLoadDone, injuries]);
+
+  // Option 2: Auto-pin any injury rows missing (posX, posY, posZ) (e.g. added via Gemini in Sheets)
+  useEffect(() => {
+    if (!resolverReady || injuries.length === 0) return;
+    const resolver = resolverRef.current;
+    if (!resolver) return;
+
+    const updatedMap = new Map<string, InjuryRecord>();
+    for (const inj of injuries) {
+      if (!needsCoordinateResolution(inj)) continue;
+      if (autoPinnedIdsRef.current.has(inj.id)) continue;
+      autoPinnedIdsRef.current.add(inj.id);
+
+      const resolved = resolver(inj.bodyPart, inj.layer);
+      if (!resolved) continue;
+
+      updatedMap.set(inj.id, {
+        ...inj,
+        layer: resolved.layer,
+        posX: resolved.posX,
+        posY: resolved.posY,
+        posZ: resolved.posZ,
+      });
+    }
+
+    if (updatedMap.size === 0) return;
+
+    const nextInjuries = injuries.map((inj) => updatedMap.get(inj.id) ?? inj);
+    setInjuries(nextInjuries);
+    persistLocal(nextInjuries, checkIns, authMode, spreadsheetId);
+
+    if (authMode === 'google' && spreadsheetId && hasValidAccessToken()) {
+      for (const updated of updatedMap.values()) {
+        void backfillInjuryRowInSheet(spreadsheetId, updated).catch((err) => {
+          console.warn('Could not backfill auto-pinned row:', err);
+        });
+      }
+    }
+  }, [injuries, resolverReady, authMode, spreadsheetId, checkIns, persistLocal]);
+
+  const handleResolverReady = useCallback((resolver: AnatomyPinResolver) => {
+    resolverRef.current = resolver;
+    setResolverReady(true);
+  }, []);
+
+  const handleCopyGemPrompt = async () => {
+    try {
+      await navigator.clipboard.writeText(GEMINI_GEM_INSTRUCTIONS);
+      setCopiedGemPrompt(true);
+      window.setTimeout(() => setCopiedGemPrompt(false), 2000);
+    } catch {
+      // Fallback: ignore if clipboard blocked
+    }
+  };
+
+  const handlePlacePin = (placement: PendingPinPlacement) => {
+    setPendingPin((prev) => ({
+      ...placement,
+      // Preserve Gemini pre-filled form data when nudging the pin position on the 3D body
+      prefill: prev?.prefill,
+    }));
+    setSelectedInjuryId(null);
+    setEditingInjuryId(null);
+    setCheckInDraft(null);
     setDrawerHeight('expanded');
   };
 
@@ -555,6 +724,7 @@ export default function App() {
           onPlacePin={handlePlacePin}
           onSelectInjury={handleSelectInjuryById}
           onHoverStructure={setHoverStructure}
+          onResolverReady={handleResolverReady}
         />
 
         {/* Top-Left: Pin Placement Mode Toggle + Calendar Day-View Picker */}
@@ -821,6 +991,15 @@ export default function App() {
               <div className="flex items-center gap-1">
                 <button
                   type="button"
+                  onClick={() => setShowGeminiModal(true)}
+                  title="Connect Gemini Chat (Gem deep links & auto-pin)"
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-semibold text-indigo-700 transition hover:bg-indigo-50"
+                >
+                  <Sparkles className="h-3 w-3" />
+                  Gemini
+                </button>
+                <button
+                  type="button"
                   disabled={syncing}
                   onClick={handleRefreshSheet}
                   title="Sync from Google Sheets"
@@ -844,24 +1023,35 @@ export default function App() {
                 <CloudOff className="h-3.5 w-3.5 shrink-0 text-stone-400" />
                 <span className="truncate font-medium text-stone-600">Guest Mode (Local)</span>
               </div>
-              {googleConfigured ? (
+              <div className="flex shrink-0 items-center gap-1.5">
                 <button
                   type="button"
-                  disabled={syncing}
-                  onClick={() => setShowPrivacyModal(true)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-800 shadow-2xs transition hover:bg-stone-100 disabled:opacity-50"
+                  onClick={() => setShowGeminiModal(true)}
+                  title="Connect Gemini Chat (Gem deep links & auto-pin)"
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-semibold text-indigo-700 transition hover:bg-indigo-50"
                 >
-                  <LogIn className="h-3 w-3" />
-                  {syncing ? 'Connecting...' : 'Sign in with Google'}
+                  <Sparkles className="h-3 w-3" />
+                  Gemini
                 </button>
-              ) : (
-                <span
-                  title="Add VITE_GOOGLE_CLIENT_ID to .env.local to enable Google Drive Sheets sync"
-                  className="rounded bg-stone-200/70 px-2 py-0.5 text-[10px] font-medium text-stone-500"
-                >
-                  Add Client ID for Drive Sync
-                </span>
-              )}
+                {googleConfigured ? (
+                  <button
+                    type="button"
+                    disabled={syncing}
+                    onClick={() => setShowPrivacyModal(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-stone-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-stone-800 shadow-2xs transition hover:bg-stone-100 disabled:opacity-50"
+                  >
+                    <LogIn className="h-3 w-3" />
+                    {syncing ? 'Connecting...' : 'Sign in with Google'}
+                  </button>
+                ) : (
+                  <span
+                    title="Add VITE_GOOGLE_CLIENT_ID to .env.local to enable Google Drive Sheets sync"
+                    className="rounded bg-stone-200/70 px-2 py-0.5 text-[10px] font-medium text-stone-500"
+                  >
+                    Add Client ID for Drive Sync
+                  </span>
+                )}
+              </div>
             </>
           )}
         </div>
@@ -955,6 +1145,7 @@ export default function App() {
         <div className="min-h-0 flex-1 overflow-hidden">
           {pendingPin ? (
             <InjuryForm
+              key={pendingPin.prefill?.fromGemini ? 'create-gemini' : 'create-manual'}
               mode="create"
               pendingPin={pendingPin}
               defaultDate={selectedDate ?? undefined}
@@ -977,7 +1168,12 @@ export default function App() {
               injury={selectedInjury}
               checkIns={selectedCheckIns}
               saving={saving}
-              onBack={() => setSelectedInjuryId(null)}
+              initialCheckInDraft={checkInDraft}
+              onClearCheckInDraft={() => setCheckInDraft(null)}
+              onBack={() => {
+                setSelectedInjuryId(null);
+                setCheckInDraft(null);
+              }}
               onEdit={() => setEditingInjuryId(selectedInjury.id)}
               onQuickStatusChange={(st) => handleQuickStatusChange(selectedInjury, st)}
               onDeleteInjury={() => handleDeleteInjury(selectedInjury.id)}
@@ -1081,6 +1277,117 @@ export default function App() {
               >
                 <LogIn className="h-3.5 w-3.5" />
                 Continue with Google
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Connect Gemini Chat / Gem Setup Modal */}
+      {showGeminiModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-stone-900/40 p-4 backdrop-blur-xs"
+          onClick={() => setShowGeminiModal(false)}
+        >
+          <div
+            className="flex max-h-[88vh] w-full max-w-lg flex-col rounded-2xl border border-stone-200 bg-white p-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-50 text-indigo-700">
+                  <Sparkles className="h-5 w-5" />
+                </div>
+                <div>
+                  <h2 className="text-base font-semibold text-stone-900">
+                    Log Injuries from Gemini Chat
+                  </h2>
+                  <p className="mt-0.5 text-xs text-stone-500">
+                    One-tap 3D pin links + Google Sheet auto-pinning
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowGeminiModal(false)}
+                className="rounded-lg p-1.5 text-stone-400 transition hover:bg-stone-100 hover:text-stone-700"
+                aria-label="Close"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="mt-4 flex-1 space-y-3 overflow-y-auto pr-1 text-xs leading-relaxed text-stone-700">
+              <ol className="list-decimal space-y-1.5 pl-4">
+                <li>
+                  Copy the Gem instructions below and create a custom Gem at{' '}
+                  <a
+                    href="https://gemini.google.com/gems/create"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="font-semibold text-indigo-700 hover:underline"
+                  >
+                    gemini.google.com/gems/create
+                  </a>
+                  .
+                </li>
+                <li>
+                  Chat naturally — e.g.{' '}
+                  <span className="italic text-stone-600">
+                    &ldquo;Log 6/10 right bicep tendonitis from ring planche today&rdquo;
+                  </span>
+                  .
+                </li>
+                <li>
+                  Tap the returned <strong>📍 Pin on Kinetic3D</strong> link — the app opens
+                  zoomed to that exact muscle/bone with the form pre-filled.
+                </li>
+              </ol>
+
+              <div className="relative rounded-xl border border-stone-200 bg-stone-50 p-3">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-stone-500">
+                    Gemini Gem Instructions
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCopyGemPrompt}
+                    className="inline-flex items-center gap-1 rounded-md bg-stone-900 px-2.5 py-1 text-[11px] font-semibold text-white transition hover:bg-stone-800"
+                  >
+                    {copiedGemPrompt ? (
+                      <>
+                        <Check className="h-3 w-3" />
+                        Copied!
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" />
+                        Copy Prompt
+                      </>
+                    )}
+                  </button>
+                </div>
+                <pre className="max-h-48 overflow-y-auto whitespace-pre-wrap font-mono text-[10px] leading-relaxed text-stone-700">
+                  {GEMINI_GEM_INSTRUCTIONS}
+                </pre>
+              </div>
+
+              <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/70 p-3 text-[11px] text-emerald-900">
+                <strong className="font-semibold">Sheet Auto-Pinning (Option 2):</strong> Any row
+                added directly to your{' '}
+                <span className="font-mono">Kinetic3D_Injury_Log</span> Google Sheet with blank{' '}
+                <span className="font-mono">posX, posY, posZ</span> automatically resolves onto
+                the matching 3D muscle/bone when you open the app and saves its coordinates back.
+              </div>
+            </div>
+
+            <div className="mt-4 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowGeminiModal(false)}
+                className="rounded-lg border border-stone-300 bg-white px-3.5 py-2 text-xs font-semibold text-stone-700 transition hover:bg-stone-50"
+              >
+                Done
               </button>
             </div>
           </div>
