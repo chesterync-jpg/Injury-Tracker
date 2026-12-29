@@ -1300,10 +1300,10 @@ export default function App() {
                 </div>
                 <div>
                   <h2 className="text-base font-semibold text-stone-900">
-                    Log Injuries from Gemini Chat
+                    Log Injuries from Gemini App
                   </h2>
                   <p className="mt-0.5 text-xs text-stone-500">
-                    One-tap 3D pin links + Google Sheet auto-pinning
+                    Direct @Google Sheets Skill + automatic 3D pinning
                   </p>
                 </div>
               </div>
@@ -1320,34 +1320,24 @@ export default function App() {
             <div className="mt-4 flex-1 space-y-3 overflow-y-auto pr-1 text-xs leading-relaxed text-stone-700">
               <ol className="list-decimal space-y-1.5 pl-4">
                 <li>
-                  Copy the Gem instructions below and create a custom Gem at{' '}
-                  <a
-                    href="https://gemini.google.com/gems/create"
-                    target="_blank"
-                    rel="noreferrer"
-                    className="font-semibold text-indigo-700 hover:underline"
-                  >
-                    gemini.google.com/gems/create
-                  </a>
-                  .
+                  Copy the Skill instructions below into your Gemini Skill (or Gem) with{' '}
+                  <strong>@Google Sheets</strong> linked to{' '}
+                  <span className="font-mono">Kinetic3D_Injury_Log</span>.
                 </li>
                 <li>
-                  Chat naturally — e.g.{' '}
-                  <span className="italic text-stone-600">
-                    &ldquo;Log 6/10 right bicep tendonitis from ring planche today&rdquo;
-                  </span>
-                  .
+                  Chat or upload a marked-up photo — Gemini writes the new row(s) directly to the{' '}
+                  <strong>Injuries</strong> tab (leaving <span className="font-mono">posX, posY, posZ</span> blank).
                 </li>
                 <li>
-                  Tap the returned <strong>📍 Pin on Kinetic3D</strong> link — the app opens
-                  zoomed to that exact muscle/bone with the form pre-filled.
+                  Open or refresh Kinetic3D — every new row automatically resolves onto the
+                  matching 3D muscle/bone and saves its coordinates back to the Sheet.
                 </li>
               </ol>
 
               <div className="relative rounded-xl border border-stone-200 bg-stone-50 p-3">
                 <div className="mb-2 flex items-center justify-between">
                   <span className="text-[10px] font-semibold uppercase tracking-wider text-stone-500">
-                    Gemini Gem Instructions
+                    Gemini Skill Instructions (@Google Sheets)
                   </span>
                   <button
                     type="button"

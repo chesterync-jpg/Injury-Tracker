@@ -100,13 +100,13 @@ const SYNONYM_MAP: Array<{ match: RegExp; keywords: string[]; preferredLayer?: A
     preferredLayer: 'Muscle',
   },
   {
-    match: /\b(golfer'?s?\s+elbow|medial\s+elbow|inner\s+elbow|forearm\s+flexor)\b/i,
+    match: /\b(golfer'?s?\s+elbow|medial\s+elbow|inner\s+elbow|forearm\s+flexor|wrist\s+flexor|medial(?:\s+proximal)?\s+forearm)\b/i,
     keywords: ['flexor carpi radialis', 'flexor carpi ulnaris', 'pronator teres', 'flexor digitorum'],
     preferredLayer: 'Muscle',
   },
   {
-    match: /\b(tennis\s+elbow|lateral\s+elbow|outer\s+elbow|forearm\s+extensor)\b/i,
-    keywords: ['extensor carpi radialis', 'brachioradialis', 'anconeus', 'extensor digitorum'],
+    match: /\b(tennis\s+elbow|lateral\s+elbow|outer\s+elbow|forearm\s+extensor|wrist\s+extensor|dorsal(?:\s+distal)?\s+forearm|back\s+of\s+(?:the\s+)?forearm)\b/i,
+    keywords: ['extensor carpi radialis longus', 'extensor carpi radialis brevis', 'extensor carpi radialis', 'extensor digitorum', 'brachioradialis'],
     preferredLayer: 'Muscle',
   },
   {
