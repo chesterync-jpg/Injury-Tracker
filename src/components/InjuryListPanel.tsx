@@ -1,9 +1,11 @@
 import { useMemo, useState } from 'react';
 import { Filter, MapPin, Plus } from 'lucide-react';
 import { AnatomyLayer } from '../lib/anatomyNaming';
+import { computeInjuryDurationSummary } from '../lib/injuryHistory';
 import {
   CheckInRecord,
   getPinVisualStyle,
+  getTodayIso,
   INJURY_STATUSES,
   InjuryRecord,
   InjuryStatus,
@@ -40,13 +42,16 @@ export function InjuryListPanel({
     return Array.from(set);
   }, [injuries]);
 
-  const checkInCounts = useMemo(() => {
-    const map = new Map<string, number>();
+  const checkInsByInjury = useMemo(() => {
+    const map = new Map<string, CheckInRecord[]>();
     for (const ci of checkIns) {
-      map.set(ci.injuryId, (map.get(ci.injuryId) ?? 0) + 1);
+      const list = map.get(ci.injuryId);
+      if (list) list.push(ci);
+      else map.set(ci.injuryId, [ci]);
     }
     return map;
   }, [checkIns]);
+  const todayIso = getTodayIso();
 
   const countsByStatus = useMemo(() => {
     const counts = { Active: 0, Healing: 0, Resolved: 0 };
@@ -177,7 +182,9 @@ export function InjuryListPanel({
             {filtered.map((inj) => {
               const visual = getPinVisualStyle(inj.severity, inj.status);
               const tags = parseSkillTags(inj.skillTag);
-              const ciCount = checkInCounts.get(inj.id) ?? 0;
+              const injCheckIns = checkInsByInjury.get(inj.id) ?? [];
+              const ciCount = injCheckIns.length;
+              const durationInfo = computeInjuryDurationSummary(inj, injCheckIns, todayIso);
               const isSelected = inj.id === selectedInjuryId;
 
               return (
@@ -206,6 +213,7 @@ export function InjuryListPanel({
                         </p>
                         <p className="mt-0.5 text-xs text-stone-500">
                           {inj.nature} · {inj.layer} · {inj.date}
+                          {durationInfo.shortLabel ? ` · ${durationInfo.shortLabel}` : ''}
                         </p>
                       </div>
                     </div>

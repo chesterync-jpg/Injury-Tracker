@@ -14,6 +14,7 @@ import {
   AnatomyMeshCandidate,
   AnatomyPinResolver,
   findBestAnatomyCandidate,
+  parseSubRegionHint,
   resolveMeshSurfacePoint,
 } from '../lib/anatomySearch';
 import { morphMaleToFemale, unmorphFemaleToMale } from '../lib/femaleMorph';
@@ -31,6 +32,7 @@ interface Viewport3DProps {
   bodySex: BodySex;
   injuries: InjuryRecord[];
   selectedInjuryId: string | null;
+  repositioningInjuryId?: string | null;
   pinMode: boolean;
   pendingPin: PendingPinPlacement | null;
   muscleOpacity: number;
@@ -227,6 +229,7 @@ export function Viewport3D({
   bodySex,
   injuries,
   selectedInjuryId,
+  repositioningInjuryId,
   pinMode,
   pendingPin,
   muscleOpacity,
@@ -291,6 +294,7 @@ export function Viewport3D({
     bodySex,
     injuries,
     pinMode,
+    repositioningInjuryId,
     muscleOpacity,
     showBones,
     showJoints,
@@ -303,6 +307,7 @@ export function Viewport3D({
     bodySex,
     injuries,
     pinMode,
+    repositioningInjuryId,
     muscleOpacity,
     showBones,
     showJoints,
@@ -762,10 +767,11 @@ export function Viewport3D({
           });
         }
 
-        const resolver: AnatomyPinResolver = (query, preferredLayer) => {
+        const resolver: AnatomyPinResolver = (query, preferredLayer, contextText) => {
           const best = findBestAnatomyCandidate(query, candidates, preferredLayer);
           if (!best) return null;
-          return resolveMeshSurfacePoint(best, modelGroup);
+          const hint = parseSubRegionHint(query, contextText);
+          return resolveMeshSurfacePoint(best, modelGroup, hint);
         };
         propsRef.current.onResolverReady?.(resolver);
 
@@ -889,7 +895,7 @@ export function Viewport3D({
     const onPointerMove = (e: PointerEvent) => {
       if (isPointerDown) return;
 
-      if (propsRef.current.pinMode) {
+      if (propsRef.current.pinMode || propsRef.current.repositioningInjuryId) {
         setHoveredPinTooltip(null);
         const result = raycastAnatomy(e);
         if (result) {
@@ -934,7 +940,7 @@ export function Viewport3D({
       const dist = Math.hypot(e.clientX - pointerDownX, e.clientY - pointerDownY);
       if (dist > DRAG_THRESHOLD_PX) return;
 
-      if (propsRef.current.pinMode) {
+      if (propsRef.current.pinMode || propsRef.current.repositioningInjuryId) {
         const result = raycastAnatomy(e);
         if (result) {
           const hit = result.hitInfo;
@@ -1093,10 +1099,10 @@ export function Viewport3D({
     } else {
       s.pendingPinGroup.visible = false;
     }
-    if (!pinMode) {
+    if (!pinMode && !repositioningInjuryId) {
       s.hoverPin.visible = false;
     }
-  }, [pendingPin, pinMode, bodySex]);
+  }, [pendingPin, pinMode, repositioningInjuryId, bodySex]);
 
   // Sync saved 3D `📍` injury pushpins mapped accurately onto the active Male/Female surface
   useEffect(() => {
@@ -1122,6 +1128,7 @@ export function Viewport3D({
     for (const injury of injuries) {
       const visual = getPinVisualStyle(injury.severity, injury.status);
       const isSelected = injury.id === selectedInjuryId;
+      const isRepositioning = injury.id === repositioningInjuryId;
       const headRadius = isSelected
         ? 0.0108
         : injury.status === 'Resolved'
@@ -1138,9 +1145,9 @@ export function Viewport3D({
 
       const pinHolder = createPushpinGroup({
         color: visual.hex,
-        opacity: visual.opacity,
+        opacity: isRepositioning ? 0.32 : visual.opacity,
         headRadius,
-        selected: isSelected,
+        selected: isSelected && !isRepositioning,
         injuryId: injury.id,
       });
       pinHolder.position.copy(renderPos);
@@ -1151,7 +1158,7 @@ export function Viewport3D({
 
       s.pinsGroup.add(pinHolder);
     }
-  }, [injuries, selectedInjuryId, bodySex]);
+  }, [injuries, selectedInjuryId, repositioningInjuryId, bodySex]);
 
   // Smooth camera preset transitions
   useEffect(() => {

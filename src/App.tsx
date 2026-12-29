@@ -35,10 +35,15 @@ import {
   GEMINI_GEM_INSTRUCTIONS,
   parseDeepLinkFromUrl,
 } from './lib/deepLink';
-import { formatDisplayDate, getActiveAndHealingForDate } from './lib/injuryHistory';
+import {
+  computeRecoveryDurationForSheet,
+  formatDisplayDate,
+  getActiveAndHealingForDate,
+} from './lib/injuryHistory';
 import {
   BodySex,
   CheckInRecord,
+  getTodayIso,
   InjuryRecord,
   InjuryStatus,
   PendingPinPlacement,
@@ -143,6 +148,15 @@ export default function App() {
   const [selectedInjuryId, setSelectedInjuryId] = useState<string | null>(null);
   const [editingInjuryId, setEditingInjuryId] = useState<string | null>(null);
   const [drawerHeight, setDrawerHeight] = useState<DrawerHeight>('collapsed');
+  const [repositionState, setRepositionState] = useState<{
+    injuryId: string;
+    returnToEdit: boolean;
+    draftPlacement: PendingPinPlacement | null;
+    updateBodyPartName: boolean;
+  } | null>(null);
+  const [editPositionOverride, setEditPositionOverride] = useState<PendingPinPlacement | null>(
+    null
+  );
 
   const googleConfigured = isGoogleAuthConfigured();
 
@@ -468,7 +482,8 @@ export default function App() {
     if (!bodyPartQuery) return;
     const resolved = resolver(
       bodyPartQuery,
-      intent.type === 'add' ? intent.layer : undefined
+      intent.type === 'add' ? intent.layer : undefined,
+      intent.type === 'add' ? intent.remarks : intent.notes
     );
 
     const nextPending: PendingPinPlacement = {
@@ -518,7 +533,7 @@ export default function App() {
       if (autoPinnedIdsRef.current.has(inj.id)) continue;
       autoPinnedIdsRef.current.add(inj.id);
 
-      const resolved = resolver(inj.bodyPart, inj.layer);
+      const resolved = resolver(inj.bodyPart, inj.layer, inj.remarks);
       if (!resolved) continue;
 
       updatedMap.set(inj.id, {
@@ -560,7 +575,99 @@ export default function App() {
     }
   };
 
+  const withAutoDuration = (
+    existing: InjuryRecord,
+    nextStatus: InjuryStatus,
+    resolvedDateIso?: string
+  ): InjuryRecord => {
+    if (nextStatus === 'Resolved') {
+      if (existing.status !== 'Resolved' || !existing.duration.trim()) {
+        return {
+          ...existing,
+          status: nextStatus,
+          duration: computeRecoveryDurationForSheet(
+            existing.date,
+            resolvedDateIso ?? getTodayIso()
+          ),
+        };
+      }
+      return { ...existing, status: nextStatus };
+    }
+    if (existing.status === 'Resolved') {
+      return { ...existing, status: nextStatus, duration: '' };
+    }
+    return { ...existing, status: nextStatus };
+  };
+
+  const handleStartReposition = (injuryId: string, returnToEdit: boolean) => {
+    const target = injuries.find((i) => i.id === injuryId);
+    if (!target) return;
+    setPinMode(false);
+    setPendingPin(null);
+    setCheckInDraft(null);
+    setRepositionState({
+      injuryId,
+      returnToEdit,
+      draftPlacement: null,
+      updateBodyPartName: false,
+    });
+    setDrawerHeight('collapsed'); // Fullscreen 3D body for precise thumb placement
+    setFocusPoint((prev) => ({
+      x: target.posX,
+      y: target.posY,
+      z: target.posZ,
+      layer: target.layer,
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+  };
+
+  const handleCancelReposition = () => {
+    const returnToEdit = repositionState?.returnToEdit ?? false;
+    setRepositionState(null);
+    setDrawerHeight(returnToEdit ? 'expanded' : 'half');
+  };
+
+  const handleConfirmReposition = async () => {
+    if (!repositionState?.draftPlacement) return;
+    const existing = injuries.find((i) => i.id === repositionState.injuryId);
+    if (!existing) {
+      setRepositionState(null);
+      return;
+    }
+    const placement = repositionState.draftPlacement;
+    const updated: InjuryRecord = {
+      ...existing,
+      layer: placement.layer,
+      posX: placement.posX,
+      posY: placement.posY,
+      posZ: placement.posZ,
+      bodyPart: repositionState.updateBodyPartName ? placement.bodyPart : existing.bodyPart,
+    };
+    await runWrite(async () => {
+      if (authMode === 'google' && spreadsheetId) {
+        await updateInjuryRow(spreadsheetId, updated);
+      }
+      const nextInjuries = injuries.map((i) => (i.id === updated.id ? updated : i));
+      setInjuries(nextInjuries);
+      persistLocal(nextInjuries, checkIns, authMode, spreadsheetId);
+      setRepositionState(null);
+      setSelectedInjuryId(updated.id);
+      setDrawerHeight('half');
+    });
+  };
+
   const handlePlacePin = (placement: PendingPinPlacement) => {
+    if (repositionState) {
+      if (repositionState.returnToEdit) {
+        setEditPositionOverride(placement);
+        setRepositionState(null);
+        setDrawerHeight('expanded');
+      } else {
+        setRepositionState((prev) => (prev ? { ...prev, draftPlacement: placement } : null));
+      }
+      return;
+    }
+
     setPendingPin((prev) => ({
       ...placement,
       // Preserve Gemini pre-filled form data when nudging the pin position on the 3D body
@@ -573,35 +680,46 @@ export default function App() {
   };
 
   const handleCreateInjury = async (record: InjuryRecord) => {
+    const normalized =
+      record.status === 'Resolved' && !record.duration.trim()
+        ? { ...record, duration: computeRecoveryDurationForSheet(record.date, getTodayIso()) }
+        : record;
     await runWrite(async () => {
       if (authMode === 'google' && spreadsheetId) {
-        await appendInjuryRow(spreadsheetId, record);
+        await appendInjuryRow(spreadsheetId, normalized);
       }
-      const nextInjuries = [...injuries, record];
+      const nextInjuries = [...injuries, normalized];
       setInjuries(nextInjuries);
       persistLocal(nextInjuries, checkIns, authMode, spreadsheetId);
       setPendingPin(null);
       setPinMode(false);
-      setSelectedInjuryId(record.id);
+      setSelectedInjuryId(normalized.id);
       setDrawerHeight('half');
     });
   };
 
   const handleUpdateInjury = async (updated: InjuryRecord) => {
+    const prev = injuries.find((i) => i.id === updated.id);
+    const finalized = prev ? withAutoDuration(prev, updated.status) : updated;
+    const recordToSave: InjuryRecord = {
+      ...updated,
+      duration: finalized.duration,
+    };
     await runWrite(async () => {
       if (authMode === 'google' && spreadsheetId) {
-        await updateInjuryRow(spreadsheetId, updated);
+        await updateInjuryRow(spreadsheetId, recordToSave);
       }
-      const nextInjuries = injuries.map((i) => (i.id === updated.id ? updated : i));
+      const nextInjuries = injuries.map((i) => (i.id === recordToSave.id ? recordToSave : i));
       setInjuries(nextInjuries);
       persistLocal(nextInjuries, checkIns, authMode, spreadsheetId);
       setEditingInjuryId(null);
-      setSelectedInjuryId(updated.id);
+      setEditPositionOverride(null);
+      setSelectedInjuryId(recordToSave.id);
     });
   };
 
   const handleQuickStatusChange = async (injury: InjuryRecord, status: InjuryStatus) => {
-    const updated: InjuryRecord = { ...injury, status };
+    const updated = withAutoDuration(injury, status);
     await handleUpdateInjury(updated);
   };
 
@@ -622,8 +740,9 @@ export default function App() {
 
   const handleAddCheckIn = async (injury: InjuryRecord, checkIn: CheckInRecord) => {
     await runWrite(async () => {
+      const baseParent = withAutoDuration(injury, checkIn.status, checkIn.date);
       const updatedParent: InjuryRecord = {
-        ...injury,
+        ...baseParent,
         severity: checkIn.severity,
         status: checkIn.status,
       };
@@ -714,8 +833,9 @@ export default function App() {
           bodySex={bodySex}
           injuries={visibleInjuries}
           selectedInjuryId={selectedInjuryId}
+          repositioningInjuryId={repositionState?.injuryId ?? null}
           pinMode={pinMode}
-          pendingPin={pendingPin}
+          pendingPin={repositionState?.draftPlacement ?? pendingPin}
           muscleOpacity={muscleOpacity}
           showBones={showBones}
           showJoints={showJoints}
@@ -879,6 +999,84 @@ export default function App() {
             </div>
           )}
         </div>
+
+        {/* Floating Reposition Pin Confirmation Bar (Detail View -> Move Pin) */}
+        {repositionState && !repositionState.returnToEdit && (
+          <div className="fixed inset-x-3 bottom-[70px] z-40 mx-auto max-w-md rounded-2xl border border-blue-200 bg-white/95 p-3.5 shadow-xl backdrop-blur-md md:absolute md:inset-x-auto md:bottom-5 md:left-1/2 md:w-[380px] md:-translate-x-1/2">
+            {!repositionState.draftPlacement ? (
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-blue-50 text-blue-600">
+                    <Crosshair className="h-4 w-4" />
+                  </div>
+                  <div>
+                    <p className="text-xs font-semibold text-stone-900">Move Pin Mode</p>
+                    <p className="text-[11px] text-stone-500">
+                      Tap the exact pain spot on the 3D body
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCancelReposition}
+                  className="rounded-lg border border-stone-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-50"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <p className="text-[10px] font-semibold uppercase tracking-wider text-blue-600">
+                      New Pin Spot — Tap elsewhere to adjust
+                    </p>
+                    <p className="mt-0.5 text-xs font-semibold text-stone-900">
+                      {repositionState.draftPlacement.bodyPart}
+                    </p>
+                    <p className="font-mono text-[10px] text-stone-400">
+                      {repositionState.draftPlacement.layer} · (
+                      {repositionState.draftPlacement.posX.toFixed(2)},{' '}
+                      {repositionState.draftPlacement.posY.toFixed(2)},{' '}
+                      {repositionState.draftPlacement.posZ.toFixed(2)})
+                    </p>
+                  </div>
+                </div>
+                <label className="flex cursor-pointer items-center gap-2 text-[11px] text-stone-600">
+                  <input
+                    type="checkbox"
+                    checked={repositionState.updateBodyPartName}
+                    onChange={(e) =>
+                      setRepositionState((prev) =>
+                        prev ? { ...prev, updateBodyPartName: e.target.checked } : null
+                      )
+                    }
+                    className="h-3.5 w-3.5 accent-stone-900"
+                  />
+                  <span>Also update body part name to match</span>
+                </label>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={handleCancelReposition}
+                    className="rounded-lg border border-stone-200 bg-white px-3 py-1.5 text-xs font-semibold text-stone-700 hover:bg-stone-50 disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={handleConfirmReposition}
+                    className="rounded-lg bg-blue-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs hover:bg-blue-700 disabled:opacity-50"
+                  >
+                    {saving ? 'Saving...' : 'Save Pin Location'}
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </main>
 
       {/* Desktop Sidebar (Left) / Mobile Collapsible Bottom Drawer */}
@@ -1159,9 +1357,15 @@ export default function App() {
             <InjuryForm
               mode="edit"
               existingInjury={editingInjury}
+              overridePlacement={editPositionOverride}
               saving={saving}
+              onStartReposition={() => handleStartReposition(editingInjury.id, true)}
               onSubmit={handleUpdateInjury}
-              onCancel={() => setEditingInjuryId(null)}
+              onCancel={() => {
+                setEditingInjuryId(null);
+                setEditPositionOverride(null);
+                setRepositionState(null);
+              }}
             />
           ) : selectedInjury ? (
             <InjuryDetailPanel
@@ -1173,8 +1377,13 @@ export default function App() {
               onBack={() => {
                 setSelectedInjuryId(null);
                 setCheckInDraft(null);
+                setRepositionState(null);
               }}
-              onEdit={() => setEditingInjuryId(selectedInjury.id)}
+              onEdit={() => {
+                setEditPositionOverride(null);
+                setEditingInjuryId(selectedInjury.id);
+              }}
+              onStartReposition={() => handleStartReposition(selectedInjury.id, false)}
               onQuickStatusChange={(st) => handleQuickStatusChange(selectedInjury, st)}
               onDeleteInjury={() => handleDeleteInjury(selectedInjury.id)}
               onAddCheckIn={(ci) => handleAddCheckIn(selectedInjury, ci)}
@@ -1325,8 +1534,10 @@ export default function App() {
                   <span className="font-mono">Kinetic3D_Injury_Log</span>.
                 </li>
                 <li>
-                  Chat or upload a marked-up photo — Gemini writes the new row(s) directly to the{' '}
-                  <strong>Injuries</strong> tab (leaving <span className="font-mono">posX, posY, posZ</span> blank).
+                  Chat or upload a <strong>marked-up photo</strong> (red line/circle on the pain
+                  spot) — Gemini writes the row to <strong>Injuries</strong> with a pinpoint{' '}
+                  <span className="font-mono">[pin: y=0.XX, ...]</span> tag and leaves{' '}
+                  <span className="font-mono">posX, posY, posZ</span> blank.
                 </li>
                 <li>
                   Open or refresh Kinetic3D — every new row automatically resolves onto the

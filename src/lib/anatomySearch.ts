@@ -19,9 +19,17 @@ export interface ResolvedAnatomyPin {
   posZ: number;
 }
 
+export interface SubRegionHint {
+  yFraction: number; // 0.0 = distal/bottom, 0.5 = mid-belly, 1.0 = proximal/top
+  hasExplicitY: boolean;
+  mlBias: 'medial' | 'lateral' | null;
+  apBias: 'anterior' | 'posterior' | null;
+}
+
 export type AnatomyPinResolver = (
   bodyPartQuery: string,
-  preferredLayer?: AnatomyLayer
+  preferredLayer?: AnatomyLayer,
+  contextText?: string
 ) => ResolvedAnatomyPin | null;
 
 const SYNONYM_MAP: Array<{ match: RegExp; keywords: string[]; preferredLayer?: AnatomyLayer }> = [
@@ -97,6 +105,11 @@ const SYNONYM_MAP: Array<{ match: RegExp; keywords: string[]; preferredLayer?: A
   {
     match: /\b(tricep|triceps)\b/i,
     keywords: ['lateral head of triceps brachii', 'long head of triceps brachii', 'medial head of triceps brachii', 'triceps brachii'],
+    preferredLayer: 'Muscle',
+  },
+  {
+    match: /\b(pronator\s+teres|proximal\s+medial\s+forearm)\b/i,
+    keywords: ['superficial head of pronator teres', 'pronator teres', 'flexor carpi radialis', 'humeral head of flexor carpi ulnaris'],
     preferredLayer: 'Muscle',
   },
   {
@@ -370,33 +383,197 @@ export function findBestAnatomyCandidate(
 }
 
 /**
- * Shoots a ray from outside the body inward toward the chosen mesh so the
- * resolved pin lands cleanly on its visible outer surface (not floating at
- * the bounding box center or buried inside).
+ * Parses pinpoint sub-region cues from `bodyPart` and optional `remarks`/`contextText`
+ * (including structured Gemini photo-markup tags like `[pin: y=0.82, medial, anterior]`)
+ * so pins land on the exact part of the muscle rather than its generic center.
+ */
+export function parseSubRegionHint(bodyPart: string, contextText?: string): SubRegionHint {
+  const combined = `${bodyPart} ${contextText ?? ''}`;
+  let yFraction = 0.5;
+  let hasExplicitY = false;
+  let mlBias: 'medial' | 'lateral' | null = null;
+  let apBias: 'anterior' | 'posterior' | null = null;
+
+  // 1. Highest priority: structured Gemini locator tag [pin: ...] or [loc: ...]
+  const tagMatch = combined.match(/\[(?:pin|loc)\s*:\s*([^\]]+)\]/i);
+  if (tagMatch) {
+    const inside = tagMatch[1];
+    const yMatch = inside.match(/y\s*=\s*(\d*\.?\d+)\s*(%?)/i);
+    if (yMatch) {
+      let val = Number(yMatch[1]);
+      if (yMatch[2] === '%' || val > 1) val /= 100;
+      if (Number.isFinite(val)) {
+        yFraction = Math.max(0.08, Math.min(0.92, val));
+        hasExplicitY = true;
+      }
+    } else if (/\b(very\s+proximal|topmost|origin)\b/i.test(inside)) {
+      yFraction = 0.85;
+      hasExplicitY = true;
+    } else if (/\b(proximal|upper|top|high|superior)\b/i.test(inside)) {
+      yFraction = 0.8;
+      hasExplicitY = true;
+    } else if (/\b(very\s+distal|insertion)\b/i.test(inside)) {
+      yFraction = 0.15;
+      hasExplicitY = true;
+    } else if (/\b(distal|lower|bottom|inferior)\b/i.test(inside)) {
+      yFraction = 0.2;
+      hasExplicitY = true;
+    }
+
+    if (/\b(medial|inner|ulnar)\b/i.test(inside)) mlBias = 'medial';
+    else if (/\b(lateral|outer|radial)\b/i.test(inside)) mlBias = 'lateral';
+
+    if (/\b(anterior|front|volar|palmar|ventral)\b/i.test(inside)) apBias = 'anterior';
+    else if (/\b(posterior|back|dorsal|rear)\b/i.test(inside)) apBias = 'posterior';
+  }
+
+  // 2. Fallback / supplement from natural language phrasing
+  if (!hasExplicitY) {
+    if (/\b(very\s+proximal|topmost|origin)\b/i.test(combined)) {
+      yFraction = 0.85;
+    } else if (/\b(proximal|upper|top|high|superior)\b/i.test(combined)) {
+      yFraction = 0.8;
+    } else if (/\b(very\s+distal|insertion)\b/i.test(combined)) {
+      yFraction = 0.15;
+    } else if (/\b(distal|lower|bottom|inferior)\b/i.test(combined)) {
+      yFraction = 0.2;
+    } else {
+      const lower = combined.toLowerCase();
+      if (/\b(forearm|pronator|flexor carpi|extensor carpi|brachioradialis)\b/.test(lower)) {
+        if (/\bnear\s+(?:the\s+)?elbow\b/.test(lower)) yFraction = 0.82;
+        else if (/\bnear\s+(?:the\s+)?wrist\b/.test(lower)) yFraction = 0.18;
+      } else if (/\b(bicep|tricep|upper arm|brachialis|humerus)\b/.test(lower)) {
+        if (/\bnear\s+(?:the\s+)?shoulder\b/.test(lower)) yFraction = 0.82;
+        else if (/\bnear\s+(?:the\s+)?elbow\b/.test(lower)) yFraction = 0.18;
+      } else if (/\b(thigh|quad|hamstring|femur|adductor)\b/.test(lower)) {
+        if (/\bnear\s+(?:the\s+)?hip\b/.test(lower)) yFraction = 0.82;
+        else if (/\bnear\s+(?:the\s+)?knee\b/.test(lower)) yFraction = 0.18;
+      } else if (/\b(calf|shin|gastrocnemius|soleus|tibialis|tibia)\b/.test(lower)) {
+        if (/\bnear\s+(?:the\s+)?knee\b/.test(lower)) yFraction = 0.82;
+        else if (/\bnear\s+(?:the\s+)?ankle\b/.test(lower)) yFraction = 0.18;
+      }
+    }
+  }
+
+  if (!mlBias) {
+    if (/\b(medial|inner|inside|ulnar)\b/i.test(combined)) mlBias = 'medial';
+    else if (/\b(lateral|outer|outside|radial)\b/i.test(combined)) mlBias = 'lateral';
+  }
+
+  if (!apBias) {
+    if (/\b(anterior|front|volar|palmar|ventral)\b/i.test(combined)) apBias = 'anterior';
+    else if (/\b(posterior|back|dorsal|rear)\b/i.test(combined)) apBias = 'posterior';
+  }
+
+  return { yFraction, hasExplicitY, mlBias, apBias };
+}
+
+/**
+ * Resolves a pinpoint outer-surface 3D coordinate on the chosen mesh using
+ * vertex slicing along the vertical fraction (`yFraction`) plus medial/lateral
+ * and anterior/posterior directional biasing.
  */
 export function resolveMeshSurfacePoint(
   candidate: AnatomyMeshCandidate,
-  modelGroup: THREE.Group
+  modelGroup: THREE.Group,
+  hint?: SubRegionHint
 ): ResolvedAnatomyPin {
   modelGroup.updateMatrixWorld(true);
   candidate.mesh.updateMatrixWorld(true);
 
+  const invModelWorld = modelGroup.matrixWorld.clone().invert();
+  const toModel = new THREE.Matrix4().multiplyMatrices(invModelWorld, candidate.mesh.matrixWorld);
+  const posAttr = candidate.mesh.geometry.attributes.position as THREE.BufferAttribute | undefined;
+
+  const effHint: SubRegionHint = hint ?? {
+    yFraction: 0.5,
+    hasExplicitY: false,
+    mlBias: null,
+    apBias: null,
+  };
+
+  // Extract mesh vertices in modelGroup local space
+  const modelVerts: THREE.Vector3[] = [];
+  let minY = Infinity;
+  let maxY = -Infinity;
+
+  if (posAttr && posAttr.count > 0) {
+    for (let i = 0; i < posAttr.count; i++) {
+      const v = new THREE.Vector3().fromBufferAttribute(posAttr, i).applyMatrix4(toModel);
+      modelVerts.push(v);
+      if (v.y < minY) minY = v.y;
+      if (v.y > maxY) maxY = v.y;
+    }
+  }
+
   const worldBox = new THREE.Box3().setFromObject(candidate.mesh);
   const worldCenter = new THREE.Vector3();
   worldBox.getCenter(worldCenter);
-  const localCenter = modelGroup.worldToLocal(worldCenter.clone());
+  const fallbackLocalCenter = modelGroup.worldToLocal(worldCenter.clone());
+
+  let sliceCenter = fallbackLocalCenter.clone();
+  let sliceVerts: THREE.Vector3[] = [];
+
+  if (modelVerts.length > 0 && Number.isFinite(minY) && Number.isFinite(maxY)) {
+    const height = Math.max(0.001, maxY - minY);
+    const targetY = minY + height * effHint.yFraction;
+    const bandHalf = Math.max(0.015, height * 0.14);
+
+    sliceVerts = modelVerts.filter((v) => Math.abs(v.y - targetY) <= bandHalf);
+    if (sliceVerts.length < 6) {
+      sliceVerts = [...modelVerts]
+        .sort((a, b) => Math.abs(a.y - targetY) - Math.abs(b.y - targetY))
+        .slice(0, Math.min(12, modelVerts.length));
+    }
+
+    sliceCenter.set(0, 0, 0);
+    for (const v of sliceVerts) sliceCenter.add(v);
+    sliceCenter.divideScalar(sliceVerts.length);
+  }
 
   const nameBlob = `${candidate.rawName} ${candidate.displayName}`.toLowerCase();
-  const outwardLocal = new THREE.Vector3(localCenter.x, 0, localCenter.z);
+  const outwardLocal = new THREE.Vector3(0, 0, 0);
 
-  if (ANTERIOR_RE.test(nameBlob)) {
-    outwardLocal.z = Math.max(Math.abs(outwardLocal.z), 0.25);
+  // Anterior / Posterior bias
+  if (effHint.apBias === 'anterior') {
+    outwardLocal.z = 0.85;
+  } else if (effHint.apBias === 'posterior') {
+    outwardLocal.z = -0.85;
+  } else if (ANTERIOR_RE.test(nameBlob)) {
+    outwardLocal.z = 0.75;
   } else if (POSTERIOR_RE.test(nameBlob)) {
-    outwardLocal.z = -Math.max(Math.abs(outwardLocal.z), 0.25);
-  } else if (outwardLocal.lengthSq() < 0.001) {
+    outwardLocal.z = -0.75;
+  } else {
+    outwardLocal.z = sliceCenter.z;
+  }
+
+  // Medial / Lateral bias (Right side is negative X, Left side is positive X)
+  if (effHint.mlBias === 'medial') {
+    outwardLocal.x = candidate.side === 'Right' ? 0.8 : candidate.side === 'Left' ? -0.8 : 0;
+  } else if (effHint.mlBias === 'lateral') {
+    outwardLocal.x = candidate.side === 'Right' ? -0.8 : candidate.side === 'Left' ? 0.8 : 0;
+  } else {
+    outwardLocal.x = Math.abs(sliceCenter.x) > 0.02 ? Math.sign(sliceCenter.x) * 0.35 : 0;
+  }
+
+  if (outwardLocal.lengthSq() < 0.001) {
     outwardLocal.set(0, 0, 1);
   }
   outwardLocal.normalize();
+
+  // Select slice anchor vertex biased toward the requested face when explicit bias exists
+  let sliceAnchor = sliceCenter.clone();
+  if (sliceVerts.length > 0 && (effHint.mlBias || effHint.apBias)) {
+    let bestDot = -Infinity;
+    const tmp = new THREE.Vector3();
+    for (const v of sliceVerts) {
+      const d = tmp.subVectors(v, sliceCenter).dot(outwardLocal);
+      if (d > bestDot) {
+        bestDot = d;
+        sliceAnchor.copy(v);
+      }
+    }
+  }
 
   const directions: THREE.Vector3[] = [
     outwardLocal,
@@ -409,18 +586,25 @@ export function resolveMeshSurfacePoint(
 
   const raycaster = new THREE.Raycaster();
   const normalMatrix = new THREE.Matrix3().getNormalMatrix(modelGroup.matrixWorld);
-  let resolvedLocal = localCenter.clone();
+  const targetWorld = modelGroup.localToWorld(sliceAnchor.clone());
+  let resolvedLocal = sliceAnchor.clone();
+  let hitFound = false;
 
   for (const dirLocal of directions) {
     const dirWorld = dirLocal.clone().applyMatrix3(normalMatrix).normalize();
-    const originWorld = worldCenter.clone().addScaledVector(dirWorld, 1.2);
+    const originWorld = targetWorld.clone().addScaledVector(dirWorld, 0.8);
     raycaster.set(originWorld, dirWorld.clone().negate());
 
     const hits = raycaster.intersectObject(candidate.mesh, false);
     if (hits.length > 0) {
       resolvedLocal = modelGroup.worldToLocal(hits[0].point.clone());
+      hitFound = true;
       break;
     }
+  }
+
+  if (!hitFound && sliceVerts.length > 0) {
+    resolvedLocal = sliceAnchor.clone();
   }
 
   return {

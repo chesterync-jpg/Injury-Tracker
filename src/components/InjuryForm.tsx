@@ -1,5 +1,5 @@
 import { FormEvent, useState } from 'react';
-import { Check, Plus, Sparkles, X } from 'lucide-react';
+import { Check, Crosshair, Plus, Sparkles, X } from 'lucide-react';
 import {
   getPinVisualStyle,
   getTodayIso,
@@ -17,20 +17,22 @@ interface InjuryFormProps {
   mode: 'create' | 'edit';
   pendingPin?: PendingPinPlacement | null;
   existingInjury?: InjuryRecord | null;
+  overridePlacement?: PendingPinPlacement | null;
   defaultDate?: string;
   saving: boolean;
+  onStartReposition?: () => void;
   onSubmit: (record: InjuryRecord) => Promise<void> | void;
   onCancel: () => void;
 }
-
-const DURATION_SUGGESTIONS = ['3 days', '1 week', '2 weeks', '1 month', 'Ongoing'];
 
 export function InjuryForm({
   mode,
   pendingPin,
   existingInjury,
+  overridePlacement,
   defaultDate,
   saving,
+  onStartReposition,
   onSubmit,
   onCancel,
 }: InjuryFormProps) {
@@ -43,7 +45,6 @@ export function InjuryForm({
   );
   const [nature, setNature] = useState(existingInjury?.nature ?? prefill?.nature ?? 'Tendonitis');
   const [severity, setSeverity] = useState(existingInjury?.severity ?? prefill?.severity ?? 5);
-  const [duration, setDuration] = useState(existingInjury?.duration ?? prefill?.duration ?? '1 week');
   const [selectedTags, setSelectedTags] = useState<string[]>(
     existingInjury
       ? parseSkillTags(existingInjury.skillTag)
@@ -57,10 +58,10 @@ export function InjuryForm({
   );
   const [remarks, setRemarks] = useState(existingInjury?.remarks ?? prefill?.remarks ?? '');
 
-  const layer = existingInjury?.layer ?? pendingPin?.layer ?? 'Muscle';
-  const posX = existingInjury?.posX ?? pendingPin?.posX ?? 0;
-  const posY = existingInjury?.posY ?? pendingPin?.posY ?? 0;
-  const posZ = existingInjury?.posZ ?? pendingPin?.posZ ?? 0;
+  const layer = overridePlacement?.layer ?? existingInjury?.layer ?? pendingPin?.layer ?? 'Muscle';
+  const posX = overridePlacement?.posX ?? existingInjury?.posX ?? pendingPin?.posX ?? 0;
+  const posY = overridePlacement?.posY ?? existingInjury?.posY ?? pendingPin?.posY ?? 0;
+  const posZ = overridePlacement?.posZ ?? existingInjury?.posZ ?? pendingPin?.posZ ?? 0;
 
   const toggleTag = (tag: string) => {
     setSelectedTags((prev) =>
@@ -88,7 +89,7 @@ export function InjuryForm({
       layer,
       nature: nature.trim() || 'Unspecified',
       severity,
-      duration: duration.trim(),
+      duration: existingInjury?.duration ?? '',
       skillTag: serializeSkillTags(selectedTags),
       status,
       remarks: remarks.trim(),
@@ -111,13 +112,23 @@ export function InjuryForm({
           <p className="text-[11px] font-semibold uppercase tracking-wider text-stone-500">
             {mode === 'create' ? 'New 3D Injury Pin' : 'Edit Injury'}
           </p>
-          <div className="mt-0.5 flex items-center gap-2">
+          <div className="mt-0.5 flex flex-wrap items-center gap-2">
             <span className="rounded bg-stone-100 px-1.5 py-0.5 text-[10px] font-semibold text-stone-700">
               {layer}
             </span>
             <span className="font-mono text-[10px] text-stone-400">
               ({posX.toFixed(2)}, {posY.toFixed(2)}, {posZ.toFixed(2)})
             </span>
+            {mode === 'edit' && onStartReposition && (
+              <button
+                type="button"
+                onClick={onStartReposition}
+                className="inline-flex items-center gap-1 rounded-md border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[10px] font-semibold text-blue-700 transition hover:bg-blue-100"
+              >
+                <Crosshair className="h-2.5 w-2.5" />
+                {overridePlacement ? 'Pin Moved' : 'Move Pin'}
+              </button>
+            )}
           </div>
         </div>
         <button
@@ -250,32 +261,6 @@ export function InjuryForm({
             placeholder="Or type a custom injury nature..."
             className="w-full rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-xs text-stone-900 focus:border-stone-900 focus:outline-none"
           />
-        </div>
-
-        {/* Recovery Duration */}
-        <div>
-          <label className="mb-1 block text-xs font-semibold text-stone-700">
-            Estimated / Actual Duration
-          </label>
-          <input
-            type="text"
-            value={duration}
-            onChange={(e) => setDuration(e.target.value)}
-            placeholder="e.g. 2 weeks"
-            className="w-full rounded-lg border border-stone-300 bg-white px-3 py-1.5 text-sm text-stone-900 focus:border-stone-900 focus:outline-none"
-          />
-          <div className="mt-1.5 flex flex-wrap gap-1">
-            {DURATION_SUGGESTIONS.map((d) => (
-              <button
-                key={d}
-                type="button"
-                onClick={() => setDuration(d)}
-                className="rounded-md bg-stone-100 px-2 py-0.5 text-[10px] font-medium text-stone-600 hover:bg-stone-200"
-              >
-                {d}
-              </button>
-            ))}
-          </div>
         </div>
 
         {/* Multi-select Calisthenics Skill Tags + Custom */}

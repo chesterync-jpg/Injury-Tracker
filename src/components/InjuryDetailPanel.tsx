@@ -3,12 +3,14 @@ import {
   ArrowLeft,
   Calendar,
   Clock,
+  Crosshair,
   Pencil,
   Plus,
   Sparkles,
   Trash2,
   Activity,
 } from 'lucide-react';
+import { computeInjuryDurationSummary } from '../lib/injuryHistory';
 import {
   CheckInRecord,
   getPinVisualStyle,
@@ -36,6 +38,7 @@ interface InjuryDetailPanelProps {
   onClearCheckInDraft?: () => void;
   onBack: () => void;
   onEdit: () => void;
+  onStartReposition: () => void;
   onQuickStatusChange: (status: InjuryStatus) => Promise<void>;
   onDeleteInjury: () => Promise<void>;
   onAddCheckIn: (checkIn: CheckInRecord) => Promise<void>;
@@ -50,6 +53,7 @@ export function InjuryDetailPanel({
   onClearCheckInDraft,
   onBack,
   onEdit,
+  onStartReposition,
   onQuickStatusChange,
   onDeleteInjury,
   onAddCheckIn,
@@ -76,6 +80,7 @@ export function InjuryDetailPanel({
 
   const visual = getPinVisualStyle(injury.severity, injury.status);
   const tags = parseSkillTags(injury.skillTag);
+  const durationSummary = computeInjuryDurationSummary(injury, checkIns, getTodayIso());
 
   const sortedCheckIns = [...checkIns].sort((a, b) => {
     if (a.date !== b.date) return b.date.localeCompare(a.date);
@@ -113,8 +118,17 @@ export function InjuryDetailPanel({
         <div className="flex items-center gap-1">
           <button
             type="button"
+            onClick={onStartReposition}
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-blue-700 transition hover:bg-blue-50"
+            title="Move this pin to a more exact spot on the 3D body"
+          >
+            <Crosshair className="h-3.5 w-3.5" />
+            Move Pin
+          </button>
+          <button
+            type="button"
             onClick={onEdit}
-            className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-stone-600 transition hover:bg-stone-100 hover:text-stone-900"
+            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-stone-600 transition hover:bg-stone-100 hover:text-stone-900"
           >
             <Pencil className="h-3.5 w-3.5" />
             Edit
@@ -175,12 +189,14 @@ export function InjuryDetailPanel({
               <Calendar className="h-3.5 w-3.5 text-stone-400" />
               {injury.date}
             </span>
-            {injury.duration && (
-              <span className="inline-flex items-center gap-1">
-                <Clock className="h-3.5 w-3.5 text-stone-400" />
-                {injury.duration}
-              </span>
-            )}
+            <span
+              className={`inline-flex items-center gap-1 font-medium ${
+                durationSummary.isResolved ? 'text-emerald-700' : 'text-stone-600'
+              }`}
+            >
+              <Clock className="h-3.5 w-3.5 opacity-70" />
+              {durationSummary.label}
+            </span>
           </div>
         </div>
 

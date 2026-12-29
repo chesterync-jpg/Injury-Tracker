@@ -141,3 +141,105 @@ export function formatDisplayDate(dateIso: string, includeYear = true): string {
     ...(includeYear ? { year: 'numeric' } : {}),
   });
 }
+
+function parseIsoToLocalMidnight(dateIso: string): Date | null {
+  const match = dateIso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return null;
+  return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+}
+
+export function diffCalendarDays(startIso: string, endIso: string): number {
+  const start = parseIsoToLocalMidnight(startIso);
+  const end = parseIsoToLocalMidnight(endIso);
+  if (!start || !end) return 0;
+  const ms = end.getTime() - start.getTime();
+  return Math.max(0, Math.round(ms / 86_400_000));
+}
+
+export function formatDurationDays(days: number): string {
+  const safe = Math.max(1, Math.round(days));
+  if (safe === 1) return '1 day';
+  if (safe < 14) return `${safe} days`;
+  const weeks = Math.floor(safe / 7);
+  const rem = safe % 7;
+  if (rem === 0) return `${safe} days (${weeks} wks)`;
+  return `${safe} days (${weeks}w ${rem}d)`;
+}
+
+/**
+ * Computes the formatted recovery duration stored in Sheet column G (`duration`)
+ * when an injury transitions to `Resolved`.
+ */
+export function computeRecoveryDurationForSheet(
+  startIso: string,
+  resolvedIso: string
+): string {
+  const days = Math.max(1, diffCalendarDays(startIso, resolvedIso));
+  return formatDurationDays(days);
+}
+
+/**
+ * Returns a human-friendly live or resolved recovery duration summary for UI display.
+ */
+export function computeInjuryDurationSummary(
+  injury: InjuryRecord,
+  injuryCheckIns: CheckInRecord[],
+  todayIso: string
+): { label: string; shortLabel: string; isResolved: boolean; days: number; resolvedDate: string | null } {
+  if (injury.status === 'Resolved') {
+    const resolvedCheckIns = injuryCheckIns
+      .filter((ci) => ci.status === 'Resolved' && Boolean(ci.date))
+      .sort((a, b) => {
+        if (a.date !== b.date) return a.date.localeCompare(b.date);
+        return a.checkInId.localeCompare(b.checkInId);
+      });
+    const latestResolved = resolvedCheckIns[resolvedCheckIns.length - 1];
+    if (latestResolved) {
+      const days = Math.max(1, diffCalendarDays(injury.date, latestResolved.date));
+      const formatted = formatDurationDays(days);
+      return {
+        label: `Recovered in ${formatted}`,
+        shortLabel: formatted,
+        isResolved: true,
+        days,
+        resolvedDate: latestResolved.date,
+      };
+    }
+    if (injury.duration.trim()) {
+      const clean = injury.duration.trim();
+      return {
+        label: `Recovered in ${clean}`,
+        shortLabel: clean,
+        isResolved: true,
+        days: 0,
+        resolvedDate: null,
+      };
+    }
+    return {
+      label: 'Resolved',
+      shortLabel: 'Resolved',
+      isResolved: true,
+      days: 0,
+      resolvedDate: null,
+    };
+  }
+
+  const elapsed = diffCalendarDays(injury.date, todayIso);
+  if (elapsed <= 0) {
+    return {
+      label: 'Ongoing · Day 1',
+      shortLabel: 'Day 1',
+      isResolved: false,
+      days: 0,
+      resolvedDate: null,
+    };
+  }
+  const formatted = formatDurationDays(elapsed);
+  return {
+    label: `Ongoing · ${formatted}`,
+    shortLabel: elapsed < 14 ? `${elapsed}d` : `${Math.floor(elapsed / 7)}w`,
+    isResolved: false,
+    days: elapsed,
+    resolvedDate: null,
+  };
+}
