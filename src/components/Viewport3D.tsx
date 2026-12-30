@@ -18,6 +18,10 @@ import {
   resolveMeshSurfacePoint,
 } from '../lib/anatomySearch';
 import { morphMaleToFemale, unmorphFemaleToMale } from '../lib/femaleMorph';
+import {
+  computeFallbackPushpinDirection,
+  computePerpendicularPinDirection,
+} from '../lib/pinOrientation';
 import { getStylePreset } from '../lib/styles';
 import {
   BodySex,
@@ -49,21 +53,6 @@ interface Viewport3DProps {
 const DRAG_THRESHOLD_PX = 30;
 const WARM_CLAY = getStylePreset('clay');
 const UP_AXIS = new THREE.Vector3(0, 1, 0);
-
-/**
- * Computes an outward-and-slightly-upward direction vector so `📍` pushpins
- * angle naturally out from the body surface like pins on a globe/mannequin.
- */
-function computePushpinDirection(x: number, y: number, z: number): THREE.Vector3 {
-  void y;
-  const horizLenSq = x * x + z * z;
-  if (horizLenSq < 0.0004) {
-    return new THREE.Vector3(0, 0.32, 1).normalize();
-  }
-  const dir = new THREE.Vector3(x, 0, z).normalize();
-  dir.y = 0.32;
-  return dir.normalize();
-}
 
 /**
  * Builds a sleek miniature `📍` pushpin with its needle tip anchored at local (0, 0, 0).
@@ -243,6 +232,8 @@ export function Viewport3D({
   onResolverReady,
 }: Viewport3DProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const pinDirCacheRef = useRef<Map<string, THREE.Vector3>>(new Map());
+  const [anatomyVersion, setAnatomyVersion] = useState(0);
   const [loadingText, setLoadingText] = useState<string>('Loading Warm Studio Clay anatomy...');
   const [loadError, setLoadError] = useState<string | null>(null);
   const [hoveredPinTooltip, setHoveredPinTooltip] = useState<{
@@ -250,6 +241,9 @@ export function Viewport3D({
     x: number;
     y: number;
   } | null>(null);
+
+  const musclesVisible = muscleOpacity > 0.05;
+  const musclesOpaque = muscleOpacity > 0.85;
 
   const stateRef = useRef<{
     scene: THREE.Scene;
@@ -315,6 +309,42 @@ export function Viewport3D({
     onSelectInjury,
     onHoverStructure,
     onResolverReady,
+  };
+
+  const getCollisionMeshesForLayer = (
+    s: NonNullable<typeof stateRef.current>,
+    sex: BodySex,
+    layer: AnatomyLayer,
+    isMusclesVisible: boolean,
+    isMusclesOpaque: boolean,
+    isBonesVisible: boolean,
+    isJointsVisible: boolean
+  ): THREE.Mesh[] => {
+    if (sex === 'female' ? !s.femaleBuilt : !s.maleLoaded) return [];
+
+    const targets: THREE.Mesh[] = [];
+    const muscleList = sex === 'female' ? s.femaleMuscleMeshes : s.maleMuscleMeshes;
+    const boneList = sex === 'female' ? s.femaleBoneMeshes : s.maleBoneMeshes;
+    const jointList = sex === 'female' ? s.femaleJointMeshes : s.maleJointMeshes;
+
+    if (isMusclesVisible && (layer === 'Muscle' || isMusclesOpaque)) {
+      for (const entry of muscleList) {
+        if (!entry.isEnvelope && entry.mesh.visible) {
+          targets.push(entry.mesh);
+        }
+      }
+    }
+    if (isBonesVisible) {
+      for (const mesh of boneList) {
+        if (mesh.visible) targets.push(mesh);
+      }
+    }
+    if (isJointsVisible) {
+      for (const mesh of jointList) {
+        if (mesh.visible) targets.push(mesh);
+      }
+    }
+    return targets;
   };
 
   /**
@@ -783,6 +813,7 @@ export function Viewport3D({
           maleRoot.visible = false;
         }
 
+        setAnatomyVersion((v) => v + 1);
         setLoadingText('');
       } catch (err) {
         if (!cancelled) {
@@ -838,9 +869,16 @@ export function Viewport3D({
       return targets;
     };
 
+    const normalMatrix = new THREE.Matrix3();
+    const invModelWorldQuat = new THREE.Quaternion();
+
     const raycastAnatomy = (
       e: PointerEvent
-    ): { hitInfo: AnatomyHitInfo; surfacePoint: THREE.Vector3 } | null => {
+    ): {
+      hitInfo: AnatomyHitInfo;
+      surfacePoint: THREE.Vector3;
+      surfaceNormal?: THREE.Vector3;
+    } | null => {
       if (!setRaycasterFromEvent(e)) return null;
       const targets = getPickableAnatomyMeshes();
       if (targets.length === 0) return null;
@@ -850,6 +888,16 @@ export function Viewport3D({
         const meta = resolveMeshMetadata(hit.object);
         if (!meta) continue;
         const surfacePoint = modelGroup.worldToLocal(hit.point.clone());
+        let surfaceNormal: THREE.Vector3 | undefined;
+        if (hit.face) {
+          normalMatrix.getNormalMatrix(hit.object.matrixWorld);
+          const worldNormal = hit.face.normal.clone().applyMatrix3(normalMatrix).normalize();
+          if (worldNormal.dot(raycaster.ray.direction) > 0) {
+            worldNormal.negate();
+          }
+          modelGroup.getWorldQuaternion(invModelWorldQuat).invert();
+          surfaceNormal = worldNormal.applyQuaternion(invModelWorldQuat).normalize();
+        }
         // Store canonical male-space coordinates so pins stay glued across Male ↔ Female toggles
         const canonical =
           propsRef.current.bodySex === 'female'
@@ -858,6 +906,7 @@ export function Viewport3D({
         const formatted = formatAnatomyName(meta.rawName);
         return {
           surfacePoint,
+          surfaceNormal,
           hitInfo: {
             rawName: meta.rawName,
             displayName: formatted.displayName,
@@ -900,11 +949,24 @@ export function Viewport3D({
         const result = raycastAnatomy(e);
         if (result) {
           const sp = result.surfacePoint;
-          hoverPin.position.copy(sp);
-          hoverPin.quaternion.setFromUnitVectors(
-            UP_AXIS,
-            computePushpinDirection(sp.x, sp.y, sp.z)
+          const hoverMeshes = getCollisionMeshesForLayer(
+            currentState,
+            propsRef.current.bodySex,
+            result.hitInfo.layer,
+            propsRef.current.muscleOpacity > 0.05,
+            propsRef.current.muscleOpacity > 0.85,
+            propsRef.current.showBones,
+            propsRef.current.showJoints
           );
+          const dir = computePerpendicularPinDirection({
+            localPoint: sp,
+            meshes: hoverMeshes,
+            modelGroup,
+            surfaceNormalHint: result.surfaceNormal,
+            fast: true,
+          });
+          hoverPin.position.copy(sp);
+          hoverPin.quaternion.setFromUnitVectors(UP_AXIS, dir);
           hoverPin.visible = true;
           renderer.domElement.style.cursor = 'crosshair';
           propsRef.current.onHoverStructure?.(result.hitInfo);
@@ -1048,6 +1110,7 @@ export function Viewport3D({
         buildMorphedFemaleFromMale(s);
         s.maleRoot.visible = false;
         s.femaleRoot.visible = true;
+        setAnatomyVersion((v) => v + 1);
         setLoadingText('');
       }, 16);
       return () => window.clearTimeout(timer);
@@ -1083,6 +1146,7 @@ export function Viewport3D({
     const s = stateRef.current;
     if (!s) return;
     if (pendingPin) {
+      s.modelGroup.updateMatrixWorld(true);
       const renderPos = mapPinPositionForSex(
         pendingPin.posX,
         pendingPin.posY,
@@ -1090,11 +1154,22 @@ export function Viewport3D({
         pendingPin.layer,
         bodySex
       );
-      s.pendingPinGroup.position.copy(renderPos);
-      s.pendingPinGroup.quaternion.setFromUnitVectors(
-        UP_AXIS,
-        computePushpinDirection(renderPos.x, renderPos.y, renderPos.z)
+      const meshes = getCollisionMeshesForLayer(
+        s,
+        bodySex,
+        pendingPin.layer,
+        musclesVisible,
+        musclesOpaque,
+        showBones,
+        showJoints
       );
+      const dir = computePerpendicularPinDirection({
+        localPoint: renderPos,
+        meshes,
+        modelGroup: s.modelGroup,
+      });
+      s.pendingPinGroup.position.copy(renderPos);
+      s.pendingPinGroup.quaternion.setFromUnitVectors(UP_AXIS, dir);
       s.pendingPinGroup.visible = true;
     } else {
       s.pendingPinGroup.visible = false;
@@ -1102,7 +1177,17 @@ export function Viewport3D({
     if (!pinMode && !repositioningInjuryId) {
       s.hoverPin.visible = false;
     }
-  }, [pendingPin, pinMode, repositioningInjuryId, bodySex]);
+  }, [
+    pendingPin,
+    pinMode,
+    repositioningInjuryId,
+    bodySex,
+    anatomyVersion,
+    musclesVisible,
+    musclesOpaque,
+    showBones,
+    showJoints,
+  ]);
 
   // Sync saved 3D `📍` injury pushpins mapped accurately onto the active Male/Female surface
   useEffect(() => {
@@ -1125,6 +1210,25 @@ export function Viewport3D({
       });
     }
 
+    s.modelGroup.updateMatrixWorld(true);
+    const meshCache = new Map<AnatomyLayer, THREE.Mesh[]>();
+    const getMeshesCached = (layer: AnatomyLayer): THREE.Mesh[] => {
+      let cached = meshCache.get(layer);
+      if (!cached) {
+        cached = getCollisionMeshesForLayer(
+          s,
+          bodySex,
+          layer,
+          musclesVisible,
+          musclesOpaque,
+          showBones,
+          showJoints
+        );
+        meshCache.set(layer, cached);
+      }
+      return cached;
+    };
+
     for (const injury of injuries) {
       const visual = getPinVisualStyle(injury.severity, injury.status);
       const isSelected = injury.id === selectedInjuryId;
@@ -1142,6 +1246,26 @@ export function Viewport3D({
         injury.layer,
         bodySex
       );
+      const meshes = getMeshesCached(injury.layer);
+      let dir: THREE.Vector3;
+      if (meshes.length > 0) {
+        const cache = pinDirCacheRef.current;
+        if (cache.size > 400) cache.clear();
+        const cacheKey = `${bodySex}|${anatomyVersion}|${musclesVisible ? 1 : 0}|${musclesOpaque ? 1 : 0}|${showBones ? 1 : 0}|${showJoints ? 1 : 0}|${injury.layer}|${injury.posX}|${injury.posY}|${injury.posZ}`;
+        const cachedDir = cache.get(cacheKey);
+        if (cachedDir) {
+          dir = cachedDir;
+        } else {
+          dir = computePerpendicularPinDirection({
+            localPoint: renderPos,
+            meshes,
+            modelGroup: s.modelGroup,
+          });
+          cache.set(cacheKey, dir.clone());
+        }
+      } else {
+        dir = computeFallbackPushpinDirection(renderPos);
+      }
 
       const pinHolder = createPushpinGroup({
         color: visual.hex,
@@ -1151,14 +1275,21 @@ export function Viewport3D({
         injuryId: injury.id,
       });
       pinHolder.position.copy(renderPos);
-      pinHolder.quaternion.setFromUnitVectors(
-        UP_AXIS,
-        computePushpinDirection(renderPos.x, renderPos.y, renderPos.z)
-      );
+      pinHolder.quaternion.setFromUnitVectors(UP_AXIS, dir);
 
       s.pinsGroup.add(pinHolder);
     }
-  }, [injuries, selectedInjuryId, repositioningInjuryId, bodySex]);
+  }, [
+    injuries,
+    selectedInjuryId,
+    repositioningInjuryId,
+    bodySex,
+    anatomyVersion,
+    musclesVisible,
+    musclesOpaque,
+    showBones,
+    showJoints,
+  ]);
 
   // Smooth camera preset transitions
   useEffect(() => {
@@ -1195,16 +1326,43 @@ export function Viewport3D({
       focusPoint.layer ?? 'Muscle',
       bodySex
     );
-    const radial = new THREE.Vector3(target.x, 0, target.z);
-    if (radial.lengthSq() < 0.002) {
-      radial.set(0, 0, 1);
+    const hasLoadedMeshes = bodySex === 'female' ? s.femaleBuilt : s.maleLoaded;
+    let camPos: THREE.Vector3;
+    if (hasLoadedMeshes) {
+      s.modelGroup.updateMatrixWorld(true);
+      const meshes = getCollisionMeshesForLayer(
+        s,
+        bodySex,
+        focusPoint.layer ?? 'Muscle',
+        propsRef.current.muscleOpacity > 0.05,
+        propsRef.current.muscleOpacity > 0.85,
+        propsRef.current.showBones,
+        propsRef.current.showJoints
+      );
+      const viewDir = computePerpendicularPinDirection({
+        localPoint: target,
+        meshes,
+        modelGroup: s.modelGroup,
+      });
+      viewDir.y = THREE.MathUtils.clamp(viewDir.y, -0.25, 0.35);
+      if (viewDir.lengthSq() < 1e-6) {
+        viewDir.set(0, 0.14, 1).normalize();
+      } else {
+        viewDir.normalize();
+      }
+      camPos = target.clone().addScaledVector(viewDir, 1.25);
     } else {
-      radial.normalize();
+      const radial = new THREE.Vector3(target.x, 0, target.z);
+      if (radial.lengthSq() < 0.002) {
+        radial.set(0, 0, 1);
+      } else {
+        radial.normalize();
+      }
+      camPos = target
+        .clone()
+        .addScaledVector(radial, 1.25)
+        .add(new THREE.Vector3(0, 0.14, 0));
     }
-    const camPos = target
-      .clone()
-      .addScaledVector(radial, 1.25)
-      .add(new THREE.Vector3(0, 0.14, 0));
 
     s.cameraAnim.startPos.copy(s.camera.position);
     s.cameraAnim.endPos.copy(camPos);
