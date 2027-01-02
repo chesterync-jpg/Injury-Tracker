@@ -1,25 +1,33 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Calendar, ChevronLeft, ChevronRight } from 'lucide-react';
+import { Calendar, ChevronLeft, ChevronRight, SlidersHorizontal, X } from 'lucide-react';
 import { formatDisplayDate, getMonthDayStatuses } from '../lib/injuryHistory';
 import { CheckInRecord, getTodayIso, InjuryRecord } from '../types/injury';
 
+export type DateToolMode = 'closed' | 'calendar' | 'slider';
+
 interface CalendarDayPickerProps {
+  mode: DateToolMode;
   selectedDate: string | null;
   injuries: InjuryRecord[];
   checkIns: CheckInRecord[];
+  onToggleMode: () => void;
+  onCloseCalendar: () => void;
   onSelectDate: (dateIso: string | null) => void;
 }
 
 const WEEKDAYS = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
 
 export function CalendarDayPicker({
+  mode,
   selectedDate,
   injuries,
   checkIns,
+  onToggleMode,
+  onCloseCalendar,
   onSelectDate,
 }: CalendarDayPickerProps) {
   const todayIso = getTodayIso();
-  const [open, setOpen] = useState(false);
+  const isCalendarOpen = mode === 'calendar';
 
   const initialParts = (selectedDate ?? todayIso).split('-').map(Number);
   const [viewYear, setViewYear] = useState(initialParts[0] || new Date().getFullYear());
@@ -28,24 +36,24 @@ export function CalendarDayPicker({
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!isCalendarOpen) return;
     const handleOutside = (e: MouseEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
+        onCloseCalendar();
       }
     };
     document.addEventListener('mousedown', handleOutside);
     return () => document.removeEventListener('mousedown', handleOutside);
-  }, [open]);
+  }, [isCalendarOpen, onCloseCalendar]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!isCalendarOpen) return;
     const parts = (selectedDate ?? todayIso).split('-').map(Number);
     if (parts[0] && parts[1]) {
       setViewYear(parts[0]);
       setViewMonth(parts[1] - 1);
     }
-  }, [open, selectedDate, todayIso]);
+  }, [isCalendarOpen, selectedDate, todayIso]);
 
   const monthStatuses = useMemo(
     () => getMonthDayStatuses(injuries, checkIns, viewYear, viewMonth),
@@ -81,33 +89,56 @@ export function CalendarDayPicker({
 
   const handlePickDay = (dateIso: string | null) => {
     onSelectDate(dateIso);
-    setOpen(false);
+    onCloseCalendar();
   };
+
+  const isHighlighted = mode !== 'closed' || Boolean(selectedDate);
+  const buttonTitle =
+    mode === 'closed'
+      ? 'Open calendar day view'
+      : mode === 'calendar'
+      ? 'Switch to day slider'
+      : 'Close day slider';
 
   return (
     <div ref={containerRef} className="relative">
       <button
         type="button"
-        onClick={() => setOpen((v) => !v)}
-        title="Filter injuries by calendar day"
+        onClick={onToggleMode}
+        title={buttonTitle}
         className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-xs font-semibold shadow-sm backdrop-blur-md transition sm:px-3 sm:py-2 ${
-          selectedDate
+          isHighlighted
             ? 'border-stone-900 bg-stone-900 text-white hover:bg-stone-800'
             : 'border-stone-200/90 bg-white/90 text-stone-800 hover:bg-white'
         }`}
       >
-        <Calendar className="h-3.5 w-3.5 shrink-0" />
-        <span className="hidden sm:inline">
-          {selectedDate ? formatDisplayDate(selectedDate, false) : 'Calendar'}
-        </span>
-        {selectedDate && (
-          <span className="text-[11px] sm:hidden">
-            {formatDisplayDate(selectedDate, false)}
-          </span>
+        {mode === 'closed' ? (
+          <>
+            <Calendar className="h-3.5 w-3.5 shrink-0" />
+            <span className="hidden sm:inline">
+              {selectedDate ? formatDisplayDate(selectedDate, false) : 'Calendar'}
+            </span>
+            {selectedDate && (
+              <span className="text-[11px] sm:hidden">
+                {formatDisplayDate(selectedDate, false)}
+              </span>
+            )}
+          </>
+        ) : mode === 'calendar' ? (
+          <>
+            <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+            <span>Slider</span>
+          </>
+        ) : (
+          <>
+            <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+            <span>{selectedDate ? formatDisplayDate(selectedDate, false) : 'Slider'}</span>
+            <X className="h-3 w-3 shrink-0 opacity-80" />
+          </>
         )}
       </button>
 
-      {open && (
+      {isCalendarOpen && (
         <div className="absolute left-0 top-full z-40 mt-2 w-[272px] rounded-2xl border border-stone-200 bg-white/95 p-3 shadow-xl backdrop-blur-md">
           {/* Month Header */}
           <div className="mb-2.5 flex items-center justify-between">

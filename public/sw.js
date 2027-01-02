@@ -1,5 +1,5 @@
 const MODEL_CACHE = 'kinetic3d-models-v1';
-const SHELL_CACHE = 'kinetic3d-shell-v8';
+const SHELL_CACHE = 'kinetic3d-shell-v9';
 
 self.addEventListener('install', (event) => {
   self.skipWaiting();

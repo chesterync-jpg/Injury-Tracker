@@ -22,7 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { CameraPreset, Viewport3D } from './components/Viewport3D';
-import { CalendarDayPicker } from './components/CalendarDayPicker';
+import { CalendarDayPicker, DateToolMode } from './components/CalendarDayPicker';
 import { DayTimelineSlider } from './components/DayTimelineSlider';
 import { InjuryForm } from './components/InjuryForm';
 import { CheckInDraft, InjuryDetailPanel } from './components/InjuryDetailPanel';
@@ -131,6 +131,7 @@ export default function App() {
     }
   });
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
+  const [dateToolMode, setDateToolMode] = useState<DateToolMode>('closed');
   const [pinMode, setPinMode] = useState<boolean>(false);
   const [pendingPin, setPendingPin] = useState<PendingPinPlacement | null>(null);
   const [hoverStructure, setHoverStructure] = useState<AnatomyHitInfo | null>(null);
@@ -449,6 +450,16 @@ export default function App() {
     }
   };
 
+  const handleToggleDateToolMode = useCallback(() => {
+    setDateToolMode((prev) =>
+      prev === 'closed' ? 'calendar' : prev === 'calendar' ? 'slider' : 'closed'
+    );
+  }, []);
+
+  const handleCloseDateTool = useCallback(() => {
+    setDateToolMode('closed');
+  }, []);
+
   // Pin Placement & CRUD handlers
   const handleTogglePinMode = () => {
     setPinMode((prev) => {
@@ -457,6 +468,7 @@ export default function App() {
         setSelectedInjuryId(null);
         setEditingInjuryId(null);
         setPendingPin(null);
+        setDateToolMode('closed');
         setDrawerHeight('collapsed'); // Unobstructed mobile body for tapping
       } else {
         setPendingPin(null);
@@ -633,6 +645,7 @@ export default function App() {
     setPinMode(false);
     setPendingPin(null);
     setCheckInDraft(null);
+    setDateToolMode('closed');
     setRepositionState({
       injuryId,
       returnToEdit,
@@ -922,12 +935,27 @@ export default function App() {
             </button>
 
             <CalendarDayPicker
+              mode={dateToolMode}
               selectedDate={selectedDate}
               injuries={injuries}
               checkIns={checkIns}
+              onToggleMode={handleToggleDateToolMode}
+              onCloseCalendar={handleCloseDateTool}
               onSelectDate={handleSelectDate}
             />
           </div>
+
+          {dateToolMode === 'slider' && !pinMode && !repositionState && (
+            <DayTimelineSlider
+              selectedDate={selectedDate}
+              injuries={injuries}
+              checkIns={checkIns}
+              treatments={treatments}
+              activeCount={activeCount}
+              healingCount={healingCount}
+              onSelectDate={handleSelectDate}
+            />
+          )}
 
           {pinMode && hoverStructure && (
             <div className="pointer-events-none max-w-[260px] rounded-xl border border-blue-200 bg-white/95 px-3 py-1.5 text-xs shadow-sm backdrop-blur-md">
@@ -1054,19 +1082,6 @@ export default function App() {
             </div>
           )}
         </div>
-
-        {/* Floating Day Timeline Slider */}
-        {injuries.length > 0 && !pinMode && !repositionState && (
-          <DayTimelineSlider
-            selectedDate={selectedDate}
-            injuries={injuries}
-            checkIns={checkIns}
-            treatments={treatments}
-            activeCount={activeCount}
-            healingCount={healingCount}
-            onSelectDate={handleSelectDate}
-          />
-        )}
 
         {/* Floating Reposition Pin Confirmation Bar (Detail View -> Move Pin) */}
         {repositionState && !repositionState.returnToEdit && (

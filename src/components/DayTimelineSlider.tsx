@@ -95,7 +95,7 @@ export function DayTimelineSlider({
     : 'Scrub days';
 
   return (
-    <div className="fixed inset-x-3 bottom-[68px] z-20 mx-auto max-w-md rounded-2xl border border-stone-200/90 bg-white/92 px-3 py-2 shadow-lg backdrop-blur-md md:absolute md:inset-x-auto md:bottom-4 md:left-1/2 md:w-[420px] md:-translate-x-1/2">
+    <div className="w-[min(340px,calc(100vw-24px))] rounded-2xl border border-stone-200/90 bg-white/95 px-3 py-2.5 shadow-xl backdrop-blur-md sm:w-[360px]">
       <div className="flex items-center justify-between gap-2">
         {/* Playback & Step Controls */}
         <div className="flex items-center gap-0.5">

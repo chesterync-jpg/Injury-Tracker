@@ -1,8 +1,63 @@
-import { CheckInRecord, InjuryRecord, InjuryStatus, TreatmentRecord } from '../types/injury';
+import {
+  CheckInRecord,
+  getTodayIso,
+  InjuryRecord,
+  InjuryStatus,
+  TreatmentRecord,
+} from '../types/injury';
 
 export interface ReconstructedInjuryState {
   status: InjuryStatus;
   severity: number;
+}
+
+export function parseDurationDays(duration: string): number | null {
+  const trimmed = duration.trim();
+  if (!trimmed) return null;
+
+  const dayMatch = trimmed.match(/(\d+)\s*days?/i);
+  if (dayMatch) return Math.max(1, Number(dayMatch[1]));
+
+  const weekMatch = trimmed.match(/(\d+)\s*(?:weeks?|wks?|w)\b/i);
+  if (weekMatch) return Math.max(1, Number(weekMatch[1]) * 7);
+
+  const monthMatch = trimmed.match(/(\d+)\s*(?:months?|mos?)\b/i);
+  if (monthMatch) return Math.max(1, Number(monthMatch[1]) * 30);
+
+  return null;
+}
+
+function inferResolvedDate(
+  injury: InjuryRecord,
+  sortedCheckIns: CheckInRecord[],
+  todayIso: string
+): string {
+  for (let i = sortedCheckIns.length - 1; i >= 0; i--) {
+    if (sortedCheckIns[i].status === 'Resolved' && sortedCheckIns[i].date) {
+      return sortedCheckIns[i].date;
+    }
+  }
+
+  const parsedDays = parseDurationDays(injury.duration);
+  if (parsedDays !== null) {
+    const candidate = addCalendarDays(injury.date, parsedDays);
+    if (sortedCheckIns.length > 0) {
+      const lastCiDate = sortedCheckIns[sortedCheckIns.length - 1].date;
+      if (lastCiDate && lastCiDate >= candidate) {
+        return addCalendarDays(lastCiDate, 1);
+      }
+    }
+    return candidate;
+  }
+
+  if (sortedCheckIns.length > 0) {
+    const lastCiDate = sortedCheckIns[sortedCheckIns.length - 1].date;
+    if (lastCiDate) {
+      return addCalendarDays(lastCiDate, 1);
+    }
+  }
+
+  return todayIso;
 }
 
 /**
@@ -12,7 +67,8 @@ export interface ReconstructedInjuryState {
 export function getInjuryStateOnDate(
   injury: InjuryRecord,
   injuryCheckIns: CheckInRecord[],
-  dateIso: string
+  dateIso: string,
+  todayIso: string = getTodayIso()
 ): ReconstructedInjuryState | null {
   if (!injury.date || dateIso < injury.date) {
     return null;
@@ -30,6 +86,27 @@ export function getInjuryStateOnDate(
     }
   }
 
+  const hasResolvedCheckIn = sorted.some((ci) => ci.status === 'Resolved');
+  if (injury.status === 'Resolved' && !hasResolvedCheckIn) {
+    const inferredResolvedDate = inferResolvedDate(injury, sorted, todayIso);
+    if (dateIso >= inferredResolvedDate) {
+      return {
+        status: 'Resolved',
+        severity: injury.severity,
+      };
+    }
+    if (latestOnOrBefore) {
+      return {
+        status: latestOnOrBefore.status,
+        severity: latestOnOrBefore.severity,
+      };
+    }
+    return {
+      status: 'Active',
+      severity: injury.severity,
+    };
+  }
+
   if (latestOnOrBefore) {
     return {
       status: latestOnOrBefore.status,
@@ -45,9 +122,17 @@ export function getInjuryStateOnDate(
   }
 
   // Check-ins exist only after `dateIso`, so the injury was Active on `dateIso`
+  let initialSeverity = injury.severity;
+  if (injury.status === 'Resolved' && injury.severity <= 1) {
+    const earliestNonResolved = sorted.find((ci) => ci.status !== 'Resolved');
+    if (earliestNonResolved) {
+      initialSeverity = earliestNonResolved.severity;
+    }
+  }
+
   return {
     status: 'Active',
-    severity: injury.severity,
+    severity: initialSeverity,
   };
 }
 
@@ -58,7 +143,8 @@ export function getInjuryStateOnDate(
 export function getActiveAndHealingForDate(
   injuries: InjuryRecord[],
   checkIns: CheckInRecord[],
-  dateIso: string
+  dateIso: string,
+  todayIso: string = getTodayIso()
 ): InjuryRecord[] {
   const byInjury = new Map<string, CheckInRecord[]>();
   for (const ci of checkIns) {
@@ -72,7 +158,7 @@ export function getActiveAndHealingForDate(
 
   const result: InjuryRecord[] = [];
   for (const injury of injuries) {
-    const state = getInjuryStateOnDate(injury, byInjury.get(injury.id) ?? [], dateIso);
+    const state = getInjuryStateOnDate(injury, byInjury.get(injury.id) ?? [], dateIso, todayIso);
     if (state && (state.status === 'Active' || state.status === 'Healing')) {
       result.push({
         ...injury,
