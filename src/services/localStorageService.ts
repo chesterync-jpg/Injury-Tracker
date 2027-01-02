@@ -1,4 +1,4 @@
-import { CheckInRecord, InjuryRecord } from '../types/injury';
+import { CheckInRecord, InjuryRecord, TreatmentRecord } from '../types/injury';
 
 const GUEST_STORAGE_KEY = 'kinetic3d_guest_data_v1';
 const SHEET_CACHE_KEY = 'kinetic3d_sheet_cache_v1';
@@ -7,6 +7,7 @@ const GOOGLE_SESSION_KEY = 'kinetic3d_google_session_v1';
 export interface StoredInjuryData {
   injuries: InjuryRecord[];
   checkIns: CheckInRecord[];
+  treatments: TreatmentRecord[];
 }
 
 export interface SheetCacheData extends StoredInjuryData {
@@ -25,14 +26,15 @@ export interface StoredGoogleSession {
 export function loadGuestData(): StoredInjuryData {
   try {
     const raw = localStorage.getItem(GUEST_STORAGE_KEY);
-    if (!raw) return { injuries: [], checkIns: [] };
+    if (!raw) return { injuries: [], checkIns: [], treatments: [] };
     const parsed = JSON.parse(raw) as Partial<StoredInjuryData>;
     return {
       injuries: Array.isArray(parsed.injuries) ? parsed.injuries : [],
       checkIns: Array.isArray(parsed.checkIns) ? parsed.checkIns : [],
+      treatments: Array.isArray(parsed.treatments) ? parsed.treatments : [],
     };
   } catch {
-    return { injuries: [], checkIns: [] };
+    return { injuries: [], checkIns: [], treatments: [] };
   }
 }
 
@@ -62,6 +64,7 @@ export function loadSheetCache(): SheetCacheData | null {
       spreadsheetId: parsed.spreadsheetId,
       injuries: Array.isArray(parsed.injuries) ? parsed.injuries : [],
       checkIns: Array.isArray(parsed.checkIns) ? parsed.checkIns : [],
+      treatments: Array.isArray(parsed.treatments) ? parsed.treatments : [],
       syncedAt: parsed.syncedAt ?? '',
     };
   } catch {

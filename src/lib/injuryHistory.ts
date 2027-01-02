@@ -1,4 +1,4 @@
-import { CheckInRecord, InjuryRecord, InjuryStatus } from '../types/injury';
+import { CheckInRecord, InjuryRecord, InjuryStatus, TreatmentRecord } from '../types/injury';
 
 export interface ReconstructedInjuryState {
   status: InjuryStatus;
@@ -154,6 +154,68 @@ export function diffCalendarDays(startIso: string, endIso: string): number {
   if (!start || !end) return 0;
   const ms = end.getTime() - start.getTime();
   return Math.max(0, Math.round(ms / 86_400_000));
+}
+
+function formatLocalDateToIso(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/**
+ * Adds a signed integer number of calendar days to a YYYY-MM-DD string using
+ * local date arithmetic so DST transitions never shift the day.
+ */
+export function addCalendarDays(baseIso: string, offsetDays: number): string {
+  const parsed = parseIsoToLocalMidnight(baseIso);
+  if (!parsed) return baseIso;
+  const shifted = new Date(
+    parsed.getFullYear(),
+    parsed.getMonth(),
+    parsed.getDate() + offsetDays
+  );
+  return formatLocalDateToIso(shifted);
+}
+
+/**
+ * Computes inclusive timeline slider bounds spanning all recorded injuries,
+ * check-ins, treatments, and optional selectedDate (minimum 6-day window).
+ */
+export function getTimelineBounds(
+  injuries: InjuryRecord[],
+  checkIns: CheckInRecord[],
+  treatments: TreatmentRecord[],
+  todayIso: string,
+  selectedDate?: string | null
+): { minDate: string; maxDate: string; totalDays: number } {
+  const validDates: string[] = [];
+  const pushIfValid = (val?: string | null) => {
+    if (val && /^\d{4}-\d{2}-\d{2}$/.test(val)) {
+      validDates.push(val);
+    }
+  };
+
+  for (const inj of injuries) pushIfValid(inj.date);
+  for (const ci of checkIns) pushIfValid(ci.date);
+  for (const tr of treatments) pushIfValid(tr.date);
+  pushIfValid(selectedDate);
+
+  let maxDate = /^\d{4}-\d{2}-\d{2}$/.test(todayIso) ? todayIso : formatLocalDateToIso(new Date());
+  for (const d of validDates) {
+    if (d > maxDate) maxDate = d;
+  }
+
+  let earliest = maxDate;
+  for (const d of validDates) {
+    if (d < earliest) earliest = d;
+  }
+
+  const floorDate = addCalendarDays(maxDate, -6);
+  const minDate = earliest < floorDate ? earliest : floorDate;
+  const totalDays = Math.max(1, diffCalendarDays(minDate, maxDate));
+
+  return { minDate, maxDate, totalDays };
 }
 
 export function formatDurationDays(days: number): string {

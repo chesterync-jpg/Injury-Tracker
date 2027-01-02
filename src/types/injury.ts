@@ -28,6 +28,37 @@ export interface CheckInRecord {
   notes: string;
 }
 
+export const TREATMENT_TYPE_PRESETS = [
+  'Acupuncture',
+  'Physiotherapy',
+  'TCM',
+  'Others',
+] as const;
+
+export type TreatmentType = (typeof TREATMENT_TYPE_PRESETS)[number];
+
+export interface TreatmentRecord {
+  treatmentId: string;
+  injuryId: string;
+  date: string; // YYYY-MM-DD
+  type: TreatmentType;
+  notes: string;
+}
+
+export function getTreatmentBadgeClass(type: TreatmentType): string {
+  switch (type) {
+    case 'Acupuncture':
+      return 'bg-teal-50 text-teal-800 border-teal-200';
+    case 'Physiotherapy':
+      return 'bg-blue-50 text-blue-800 border-blue-200';
+    case 'TCM':
+      return 'bg-amber-50 text-amber-800 border-amber-200';
+    case 'Others':
+    default:
+      return 'bg-stone-100 text-stone-700 border-stone-200';
+  }
+}
+
 export interface PendingPinPlacement {
   bodyPart: string;
   rawMeshName: string;

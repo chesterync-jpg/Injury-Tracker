@@ -11,11 +11,13 @@ import {
   InjuryStatus,
   parseSkillTags,
   SKILL_TAG_PRESETS,
+  TreatmentRecord,
 } from '../types/injury';
 
 interface InjuryListPanelProps {
   injuries: InjuryRecord[];
   checkIns: CheckInRecord[];
+  treatments: TreatmentRecord[];
   selectedInjuryId: string | null;
   onSelectInjury: (injury: InjuryRecord) => void;
   onStartPinMode: () => void;
@@ -24,6 +26,7 @@ interface InjuryListPanelProps {
 export function InjuryListPanel({
   injuries,
   checkIns,
+  treatments,
   selectedInjuryId,
   onSelectInjury,
   onStartPinMode,
@@ -51,6 +54,14 @@ export function InjuryListPanel({
     }
     return map;
   }, [checkIns]);
+
+  const treatmentCountsByInjury = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const tr of treatments) {
+      map.set(tr.injuryId, (map.get(tr.injuryId) ?? 0) + 1);
+    }
+    return map;
+  }, [treatments]);
   const todayIso = getTodayIso();
 
   const countsByStatus = useMemo(() => {
@@ -184,8 +195,12 @@ export function InjuryListPanel({
               const tags = parseSkillTags(inj.skillTag);
               const injCheckIns = checkInsByInjury.get(inj.id) ?? [];
               const ciCount = injCheckIns.length;
+              const trCount = treatmentCountsByInjury.get(inj.id) ?? 0;
               const durationInfo = computeInjuryDurationSummary(inj, injCheckIns, todayIso);
               const isSelected = inj.id === selectedInjuryId;
+              const countParts: string[] = [];
+              if (ciCount > 0) countParts.push(`${ciCount} check-in${ciCount === 1 ? '' : 's'}`);
+              if (trCount > 0) countParts.push(`${trCount} treatment${trCount === 1 ? '' : 's'}`);
 
               return (
                 <button
@@ -224,7 +239,7 @@ export function InjuryListPanel({
                     </span>
                   </div>
 
-                  {(tags.length > 0 || ciCount > 0) && (
+                  {(tags.length > 0 || countParts.length > 0) && (
                     <div className="mt-2 flex flex-wrap items-center gap-1.5 pl-5">
                       {tags.map((tag) => (
                         <span
@@ -234,9 +249,9 @@ export function InjuryListPanel({
                           {tag}
                         </span>
                       ))}
-                      {ciCount > 0 && (
+                      {countParts.length > 0 && (
                         <span className="ml-auto text-[10px] font-medium text-stone-400">
-                          {ciCount} check-in{ciCount === 1 ? '' : 's'}
+                          {countParts.join(' · ')}
                         </span>
                       )}
                     </div>

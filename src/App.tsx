@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { CameraPreset, Viewport3D } from './components/Viewport3D';
 import { CalendarDayPicker } from './components/CalendarDayPicker';
+import { DayTimelineSlider } from './components/DayTimelineSlider';
 import { InjuryForm } from './components/InjuryForm';
 import { CheckInDraft, InjuryDetailPanel } from './components/InjuryDetailPanel';
 import { InjuryListPanel } from './components/InjuryListPanel';
@@ -47,6 +48,7 @@ import {
   InjuryRecord,
   InjuryStatus,
   PendingPinPlacement,
+  TreatmentRecord,
 } from './types/injury';
 import {
   clearGuestData,
@@ -61,11 +63,13 @@ import {
   appendCheckInRow,
   appendGuestImportBatch,
   appendInjuryRow,
+  appendTreatmentRow,
   AuthExpiredError,
   backfillInjuryRowInSheet,
   clearAccessToken,
   deleteCheckInRow,
   deleteInjuryAndCheckIns,
+  deleteTreatmentRow,
   fetchAllSheetData,
   fetchAndPersistUserEmail,
   findOrCreateSpreadsheet,
@@ -89,6 +93,7 @@ export default function App() {
   // Data state
   const [injuries, setInjuries] = useState<InjuryRecord[]>([]);
   const [checkIns, setCheckIns] = useState<CheckInRecord[]>([]);
+  const [treatments, setTreatments] = useState<TreatmentRecord[]>([]);
 
   // Auth & Sync state
   const [authMode, setAuthMode] = useState<AuthMode>('guest');
@@ -100,6 +105,7 @@ export default function App() {
   const [guestImportOffer, setGuestImportOffer] = useState<{
     injuries: InjuryRecord[];
     checkIns: CheckInRecord[];
+    treatments: TreatmentRecord[];
   } | null>(null);
   const [showPrivacyModal, setShowPrivacyModal] = useState<boolean>(false);
   const [showGeminiModal, setShowGeminiModal] = useState<boolean>(false);
@@ -170,14 +176,25 @@ export default function App() {
   }, []);
 
   const persistLocal = useCallback(
-    (nextInjuries: InjuryRecord[], nextCheckIns: CheckInRecord[], mode: AuthMode, sheetId: string | null) => {
+    (
+      nextInjuries: InjuryRecord[],
+      nextCheckIns: CheckInRecord[],
+      nextTreatments: TreatmentRecord[],
+      mode: AuthMode,
+      sheetId: string | null
+    ) => {
       if (mode === 'guest') {
-        saveGuestData({ injuries: nextInjuries, checkIns: nextCheckIns });
+        saveGuestData({
+          injuries: nextInjuries,
+          checkIns: nextCheckIns,
+          treatments: nextTreatments,
+        });
       } else if (sheetId) {
         saveSheetCache({
           spreadsheetId: sheetId,
           injuries: nextInjuries,
           checkIns: nextCheckIns,
+          treatments: nextTreatments,
           syncedAt: new Date().toISOString(),
         });
       }
@@ -197,11 +214,13 @@ export default function App() {
         });
         setInjuries(sheetData.injuries);
         setCheckIns(sheetData.checkIns);
+        setTreatments(sheetData.treatments);
         setSessionExpired(false);
         saveSheetCache({
           spreadsheetId: sheetId,
           injuries: sheetData.injuries,
           checkIns: sheetData.checkIns,
+          treatments: sheetData.treatments,
           syncedAt: new Date().toISOString(),
         });
       } catch (err) {
@@ -229,6 +248,7 @@ export default function App() {
     if (savedSession?.connected && activeSheetId) {
       setInjuries(cached?.injuries ?? []);
       setCheckIns(cached?.checkIns ?? []);
+      setTreatments(cached?.treatments ?? []);
       setSpreadsheetId(activeSheetId);
       setAuthMode('google');
       setSessionExpired(false); // Optimistic while restoring/refreshing silently
@@ -274,12 +294,14 @@ export default function App() {
     if (cached && cached.injuries.length > 0 && guest.injuries.length === 0) {
       setInjuries(cached.injuries);
       setCheckIns(cached.checkIns);
+      setTreatments(cached.treatments);
       setSpreadsheetId(cached.spreadsheetId);
       setAuthMode('google');
       setSessionExpired(true);
     } else {
       setInjuries(guest.injuries);
       setCheckIns(guest.checkIns);
+      setTreatments(guest.treatments);
       setAuthMode('guest');
     }
     setInitialLoadDone(true);
@@ -325,11 +347,13 @@ export default function App() {
       const sheetData = await fetchAllSheetData(sheetId);
       setInjuries(sheetData.injuries);
       setCheckIns(sheetData.checkIns);
+      setTreatments(sheetData.treatments);
       setAuthMode('google');
       saveSheetCache({
         spreadsheetId: sheetId,
         injuries: sheetData.injuries,
         checkIns: sheetData.checkIns,
+        treatments: sheetData.treatments,
         syncedAt: new Date().toISOString(),
       });
 
@@ -374,6 +398,7 @@ export default function App() {
     const guest = loadGuestData();
     setInjuries(guest.injuries);
     setCheckIns(guest.checkIns);
+    setTreatments(guest.treatments);
   };
 
   const handleImportGuestPins = async () => {
@@ -384,13 +409,16 @@ export default function App() {
       await appendGuestImportBatch(
         spreadsheetId,
         guestImportOffer.injuries,
-        guestImportOffer.checkIns
+        guestImportOffer.checkIns,
+        guestImportOffer.treatments
       );
       const mergedInjuries = [...injuries, ...guestImportOffer.injuries];
       const mergedCheckIns = [...checkIns, ...guestImportOffer.checkIns];
+      const mergedTreatments = [...treatments, ...guestImportOffer.treatments];
       setInjuries(mergedInjuries);
       setCheckIns(mergedCheckIns);
-      persistLocal(mergedInjuries, mergedCheckIns, 'google', spreadsheetId);
+      setTreatments(mergedTreatments);
+      persistLocal(mergedInjuries, mergedCheckIns, mergedTreatments, 'google', spreadsheetId);
       clearGuestData();
       setGuestImportOffer(null);
     } catch (err) {
@@ -549,7 +577,7 @@ export default function App() {
 
     const nextInjuries = injuries.map((inj) => updatedMap.get(inj.id) ?? inj);
     setInjuries(nextInjuries);
-    persistLocal(nextInjuries, checkIns, authMode, spreadsheetId);
+    persistLocal(nextInjuries, checkIns, treatments, authMode, spreadsheetId);
 
     if (authMode === 'google' && spreadsheetId && hasValidAccessToken()) {
       for (const updated of updatedMap.values()) {
@@ -558,7 +586,7 @@ export default function App() {
         });
       }
     }
-  }, [injuries, resolverReady, authMode, spreadsheetId, checkIns, persistLocal]);
+  }, [injuries, resolverReady, authMode, spreadsheetId, checkIns, treatments, persistLocal]);
 
   const handleResolverReady = useCallback((resolver: AnatomyPinResolver) => {
     resolverRef.current = resolver;
@@ -649,7 +677,7 @@ export default function App() {
       }
       const nextInjuries = injuries.map((i) => (i.id === updated.id ? updated : i));
       setInjuries(nextInjuries);
-      persistLocal(nextInjuries, checkIns, authMode, spreadsheetId);
+      persistLocal(nextInjuries, checkIns, treatments, authMode, spreadsheetId);
       setRepositionState(null);
       setSelectedInjuryId(updated.id);
       setDrawerHeight('half');
@@ -690,7 +718,7 @@ export default function App() {
       }
       const nextInjuries = [...injuries, normalized];
       setInjuries(nextInjuries);
-      persistLocal(nextInjuries, checkIns, authMode, spreadsheetId);
+      persistLocal(nextInjuries, checkIns, treatments, authMode, spreadsheetId);
       setPendingPin(null);
       setPinMode(false);
       setSelectedInjuryId(normalized.id);
@@ -711,7 +739,7 @@ export default function App() {
       }
       const nextInjuries = injuries.map((i) => (i.id === recordToSave.id ? recordToSave : i));
       setInjuries(nextInjuries);
-      persistLocal(nextInjuries, checkIns, authMode, spreadsheetId);
+      persistLocal(nextInjuries, checkIns, treatments, authMode, spreadsheetId);
       setEditingInjuryId(null);
       setEditPositionOverride(null);
       setSelectedInjuryId(recordToSave.id);
@@ -730,9 +758,11 @@ export default function App() {
       }
       const nextInjuries = injuries.filter((i) => i.id !== injuryId);
       const nextCheckIns = checkIns.filter((c) => c.injuryId !== injuryId);
+      const nextTreatments = treatments.filter((t) => t.injuryId !== injuryId);
       setInjuries(nextInjuries);
       setCheckIns(nextCheckIns);
-      persistLocal(nextInjuries, nextCheckIns, authMode, spreadsheetId);
+      setTreatments(nextTreatments);
+      persistLocal(nextInjuries, nextCheckIns, nextTreatments, authMode, spreadsheetId);
       setSelectedInjuryId(null);
       setEditingInjuryId(null);
     });
@@ -754,7 +784,7 @@ export default function App() {
       const nextInjuries = injuries.map((i) => (i.id === injury.id ? updatedParent : i));
       setCheckIns(nextCheckIns);
       setInjuries(nextInjuries);
-      persistLocal(nextInjuries, nextCheckIns, authMode, spreadsheetId);
+      persistLocal(nextInjuries, nextCheckIns, treatments, authMode, spreadsheetId);
     });
   };
 
@@ -765,7 +795,29 @@ export default function App() {
       }
       const nextCheckIns = checkIns.filter((c) => c.checkInId !== checkInId);
       setCheckIns(nextCheckIns);
-      persistLocal(injuries, nextCheckIns, authMode, spreadsheetId);
+      persistLocal(injuries, nextCheckIns, treatments, authMode, spreadsheetId);
+    });
+  };
+
+  const handleAddTreatment = async (treatment: TreatmentRecord) => {
+    await runWrite(async () => {
+      if (authMode === 'google' && spreadsheetId) {
+        await appendTreatmentRow(spreadsheetId, treatment);
+      }
+      const nextTreatments = [...treatments, treatment];
+      setTreatments(nextTreatments);
+      persistLocal(injuries, checkIns, nextTreatments, authMode, spreadsheetId);
+    });
+  };
+
+  const handleDeleteTreatment = async (treatmentId: string) => {
+    await runWrite(async () => {
+      if (authMode === 'google' && spreadsheetId) {
+        await deleteTreatmentRow(spreadsheetId, treatmentId);
+      }
+      const nextTreatments = treatments.filter((t) => t.treatmentId !== treatmentId);
+      setTreatments(nextTreatments);
+      persistLocal(injuries, checkIns, nextTreatments, authMode, spreadsheetId);
     });
   };
 
@@ -807,6 +859,9 @@ export default function App() {
   const editingInjury = injuries.find((i) => i.id === editingInjuryId) ?? null;
   const selectedCheckIns = selectedInjury
     ? checkIns.filter((c) => c.injuryId === selectedInjury.id)
+    : [];
+  const selectedTreatments = selectedInjury
+    ? treatments.filter((t) => t.injuryId === selectedInjury.id)
     : [];
 
   const activeCount = visibleInjuries.filter((i) => i.status === 'Active').length;
@@ -999,6 +1054,19 @@ export default function App() {
             </div>
           )}
         </div>
+
+        {/* Floating Day Timeline Slider */}
+        {injuries.length > 0 && !pinMode && !repositionState && (
+          <DayTimelineSlider
+            selectedDate={selectedDate}
+            injuries={injuries}
+            checkIns={checkIns}
+            treatments={treatments}
+            activeCount={activeCount}
+            healingCount={healingCount}
+            onSelectDate={handleSelectDate}
+          />
+        )}
 
         {/* Floating Reposition Pin Confirmation Bar (Detail View -> Move Pin) */}
         {repositionState && !repositionState.returnToEdit && (
@@ -1371,6 +1439,7 @@ export default function App() {
             <InjuryDetailPanel
               injury={selectedInjury}
               checkIns={selectedCheckIns}
+              treatments={selectedTreatments}
               saving={saving}
               initialCheckInDraft={checkInDraft}
               onClearCheckInDraft={() => setCheckInDraft(null)}
@@ -1388,11 +1457,14 @@ export default function App() {
               onDeleteInjury={() => handleDeleteInjury(selectedInjury.id)}
               onAddCheckIn={(ci) => handleAddCheckIn(selectedInjury, ci)}
               onDeleteCheckIn={handleDeleteCheckIn}
+              onAddTreatment={handleAddTreatment}
+              onDeleteTreatment={handleDeleteTreatment}
             />
           ) : (
             <InjuryListPanel
               injuries={visibleInjuries}
               checkIns={checkIns}
+              treatments={treatments}
               selectedInjuryId={selectedInjuryId}
               onSelectInjury={handleSelectInjury}
               onStartPinMode={handleTogglePinMode}
